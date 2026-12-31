@@ -20,6 +20,7 @@ type Buffer struct {
 	rowFreeze    int          // Number of frozen header rows (0 or 1)
 	colFreeze    int          // Number of frozen columns (0 or 1)
 	selectedCell [][]int      // Selected cell coordinates
+	pad          string       // Fills the cells a short row lacks
 	mu           sync.RWMutex // Guards every field above
 }
 
@@ -47,6 +48,7 @@ func createNewBuffer() *Buffer {
 		rowFreeze:    1,
 		colFreeze:    1,
 		selectedCell: [][]int{},
+		pad:          "NaN",
 	}
 }
 
@@ -110,7 +112,7 @@ func (b *Buffer) appendRowUnsafe(s []string, strict bool) error {
 	}
 	s = s[:len(s):len(s)]
 	for len(s) < b.colLen {
-		s = append(s, "NaN")
+		s = append(s, b.pad)
 	}
 	b.cont = append(b.cont, s)
 	b.rowLen++
@@ -119,18 +121,17 @@ func (b *Buffer) appendRowUnsafe(s []string, strict bool) error {
 }
 
 // resizeColUnsafe adjusts the number of columns (must be called with lock held)
-// Fills missing columns with "NaN"
+// Fills missing columns with the buffer's pad value
 func (b *Buffer) resizeColUnsafe(n int) {
 	if n <= b.colLen {
 		return
 	}
 	b.colLen = n
 
-	// Fill missing columns with NaN
 	for ii := range b.cont {
 		b.cont[ii] = b.cont[ii][:len(b.cont[ii]):len(b.cont[ii])]
 		for len(b.cont[ii]) < n {
-			b.cont[ii] = append(b.cont[ii], "NaN")
+			b.cont[ii] = append(b.cont[ii], b.pad)
 		}
 	}
 
@@ -372,6 +373,7 @@ func (b *Buffer) filterByColumn(colIndex int, options FilterOptions) *Buffer {
 
 	filtered := createNewBuffer()
 	filtered.sep = b.sep
+	filtered.pad = b.pad
 	filtered.colLen = b.colLen
 	filtered.rowFreeze = b.rowFreeze
 	filtered.colFreeze = b.colFreeze

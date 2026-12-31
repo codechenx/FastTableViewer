@@ -81,7 +81,7 @@ func buildFileInfoStr() string {
 	rowFreeze, _ := view.Freeze()
 
 	return fmt.Sprintf("%s  %s×%d  ·  %d hidden  ·  c columns  ·  ? help",
-		filepath.Base(args.FileName), formatCount(rows-rowFreeze), len(view.VisibleColumns()), cols-len(view.VisibleColumns()))
+		filepath.Base(args.FileName), formatCount(max(rows-rowFreeze, 0)), len(view.VisibleColumns()), cols-len(view.VisibleColumns()))
 }
 
 // visibleRows and visibleCols are the bounds navigation clamps against.
@@ -93,6 +93,9 @@ func visibleCols() int { return len(view.VisibleColumns()) }
 // totals to measure them against, and no name for the column they referred to.
 func buildCursorPosStr(row, column int) string {
 	rows, _ := view.Dims()
+	if rows == 0 {
+		return "" // an empty sheet, or one whose rows are still to come
+	}
 	cols := visibleCols()
 	source := view.SourceColumn(column)
 	if source < 0 {
@@ -188,10 +191,19 @@ func drawUI() error {
 	cursorPosStr = buildCursorPosStr(0, 0) //footer right
 	if statusMessage == "" {
 		statusMessage = "All Done"
+		if visibleRows() == 0 {
+			statusMessage = emptySheetStatus
+		}
 	}
 	fileNameStr = buildFileInfoStr() //footer left
 
-	mainPage = tview.NewFrame(bufferTable).
+	var body tview.Primitive = bufferTable
+	if len(sheets.list) > 1 {
+		body = tview.NewFlex().SetDirection(tview.FlexRow).
+			AddItem(bufferTable, 0, 1, true).
+			AddItem(newSheetStrip(), 1, 0, false)
+	}
+	mainPage = tview.NewFrame(body).
 		SetBorders(0, 0, 0, 0, 0, 0)
 	drawFooter(fileNameStr, statusMessage, cursorPosStr)
 
@@ -218,6 +230,13 @@ func drawUI() error {
 
 	//bufferTable HotKey Event
 	bufferTable.SetInputCapture(func(event *tcell.EventKey) *tcell.EventKey {
+		if handleSheetKey(event) {
+			return nil
+		}
+		// Every other key but these acts on a cell, and there is none.
+		if visibleRows() == 0 && (event.Key() != tcell.KeyRune || event.Rune() != 'q' && event.Rune() != '?') {
+			return nil
+		}
 		if event.Key() == tcell.KeyEnter {
 			row, column := bufferTable.GetSelection()
 			showRowViewer(row, column)

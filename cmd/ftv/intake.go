@@ -21,6 +21,11 @@ type Source struct {
 
 	Reader io.Reader
 
+	// Cells, when set, supplies rows already split into cells, as a workbook
+	// does, and Reader is unused. It returns the next row and the bytes
+	// consumed so far, then io.EOF. A blank row has no cells.
+	Cells func() (row []string, consumed int64, err error)
+
 	// Size is the total byte count when it is known, 0 for a stream.
 	Size int64
 
@@ -89,6 +94,106 @@ func (in Intake) Into(b *Buffer) error {
 		defer func() { _ = in.Source.Close() }()
 	}
 
+	every := in.ProgressEvery
+	if every <= 0 {
+		every = 500
+	}
+
+	state := &intakeState{
+		in:         in,
+		b:          b,
+		every:      every,
+		total:      in.Source.Size,
+		lastReport: time.Now(),
+	}
+
+	load := state.loadText
+	if in.Source.Cells != nil {
+		load = state.loadCells
+	}
+	if err := load(); err != nil {
+		return err
+	}
+
+	b.detectAllColumnTypes()
+	state.report()
+	return nil
+}
+
+// loadCells loads rows that arrive already split. It applies the same row
+// rules as the text path, though not Strict: a workbook does not record the
+// blanks at the end of a row, so a short one is not missing anything.
+func (s *intakeState) loadCells() error {
+	s.b.mu.Lock()
+	s.b.pad = ""
+	s.b.mu.Unlock()
+
+	cfg := s.in.Config
+	skipLeft := cfg.SkipLines
+	started := false // whether any content has been seen, skipped or not
+	batch := make([][]string, 0, intakeBatchSize)
+	pending := int64(0) // bytes consumed as of the last row in batch
+
+	flush := func() error {
+		if err := s.b.appendRows(batch, false); err != nil {
+			return err
+		}
+		s.rowCount += len(batch)
+		s.sinceR += len(batch)
+		s.loaded = pending
+		batch = batch[:0]
+		return nil
+	}
+
+	for cfg.MaxLines <= 0 || s.rowCount+len(batch) < cfg.MaxLines {
+		row, consumed, err := s.in.Source.Cells()
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			return err
+		}
+		pending = consumed
+
+		// Blank rows are gaps worth keeping, except above the header, where
+		// one would be taken for it.
+		started = started || len(row) > 0
+		if !started {
+			continue
+		}
+		if skipLeft > 0 {
+			skipLeft--
+			continue
+		}
+		if len(row) == 0 && s.rowCount+len(batch) == 0 {
+			continue
+		}
+		if len(row) > 0 && skipLine(row[0], cfg.SkipPrefix) {
+			continue
+		}
+		if len(row) > 0 {
+			if row, err = visibleFields(row, cfg.ShowCols, cfg.HideCols); err != nil {
+				return err
+			}
+		}
+		batch = append(batch, row)
+
+		// The first report waits for a few rows, because its caller draws on
+		// it and would take a lone header for an empty file.
+		if s.rowCount+len(batch) >= intakeDetectLines && (len(batch) >= intakeBatchSize || s.rowCount == 0 || s.reportDue()) {
+			if err := flush(); err != nil {
+				return err
+			}
+			s.report()
+		}
+	}
+	return flush()
+}
+
+// loadText splits lines into fields and loads them.
+func (s *intakeState) loadText() error {
+	in, b := s.in, s.b
+
 	scanner := bufio.NewScanner(in.Source.Reader)
 	scanner.Split(bufio.ScanLines)
 	scanner.Buffer(make([]byte, intakeScanBuffer), intakeScanBuffer)
@@ -114,32 +219,21 @@ func (in Intake) Into(b *Buffer) error {
 	b.sep = sep
 	b.mu.Unlock()
 
-	every := in.ProgressEvery
-	if every <= 0 {
-		every = 500
-	}
+	s.sep = sep
+	s.lastReport = time.Now() // waiting on a slow stream for these lines is not overdue
 
-	state := &intakeState{
-		in:         in,
-		b:          b,
-		sep:        sep,
-		every:      every,
-		total:      in.Source.Size,
-		lastReport: time.Now(),
-	}
-
-	if err := state.appendBatch(head); err != nil {
+	if err := s.appendBatch(head); err != nil {
 		return err
 	}
 	// Tell the caller the first rows are in, so a progressive renderer can
 	// paint something immediately rather than waiting for a full batch.
-	state.report()
+	s.report()
 
 	// Reserve the row index up front, estimating the count from the source
 	// size and the average line length seen so far. Growing it by appending
 	// reallocates and copies repeatedly, which was the single largest source
 	// of allocation in a large load.
-	b.reserveRows(state.estimateRows())
+	b.reserveRows(s.estimateRows())
 
 	// Stream the rest in batches. Each batch parses in parallel and appends in
 	// input order, so row order always matches the source.
@@ -156,18 +250,18 @@ func (in Intake) Into(b *Buffer) error {
 			return nil
 		}
 		blob := string(raw)
-		batch := state.lines[:0]
+		batch := s.lines[:0]
 		for _, sp := range spans {
 			batch = append(batch, blob[sp[0]:sp[1]])
 		}
-		state.lines = batch
+		s.lines = batch
 
 		raw = raw[:0]
 		spans = spans[:0]
-		return state.appendBatch(batch)
+		return s.appendBatch(batch)
 	}
 
-	for !state.done() {
+	for !s.done() {
 		line, ok := lines.nextBytes()
 		if !ok {
 			break
@@ -179,7 +273,7 @@ func (in Intake) Into(b *Buffer) error {
 		// Flush a full batch, or a partial one once a report is due. Waiting
 		// for a full batch means a slow stream shows nothing at all until its
 		// producer closes, which defeats progressive rendering.
-		if len(spans) >= intakeBatchSize || state.reportDue() {
+		if len(spans) >= intakeBatchSize || s.reportDue() {
 			if err := flush(); err != nil {
 				return err
 			}
@@ -189,13 +283,7 @@ func (in Intake) Into(b *Buffer) error {
 		return err
 	}
 
-	if err := scanner.Err(); err != nil {
-		return err
-	}
-
-	b.detectAllColumnTypes()
-	state.report()
-	return nil
+	return scanner.Err()
 }
 
 // separator resolves the column separator: an explicit setting wins, then the

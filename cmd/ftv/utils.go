@@ -148,6 +148,11 @@ func getHelpContent() string {
 [::b][blue]📊 Stats[white]
   [yellow]i[-]                   Show stats info for current column
 
+[::b][green]Excel sheets[white]
+  [yellow]Tab / Shift-Tab[-]     Next or previous sheet
+  [yellow]o[-]                   List the sheets, hidden ones included
+  Each sheet keeps its own filters, search, sort and cursor.
+
 [::b][cyan]Row viewer[white]
   [yellow]Enter[-]               Read complete values with word wrapping
   [yellow]j/k, arrows, PgUp/PgDn[-] Scroll the record

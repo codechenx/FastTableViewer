@@ -11,6 +11,7 @@ type Args struct {
 	Header     int      //header display mode
 	NLine      int      //number of lines that should be displayed
 	Strict     bool     // check for missing data
+	Sheet      string   // workbook sheet to start on, by name or position
 	AsyncLoad  bool     // enable async loading for progressive rendering
 }
 
@@ -23,6 +24,7 @@ func (args *Args) setDefault() {
 	args.Header = 0
 	args.NLine = 0
 	args.Strict = false
+	args.Sheet = ""
 	args.AsyncLoad = true // default to async loading
 }
 

@@ -1,6 +1,6 @@
 # Fast Table Viewer for Terminal
 
-**A fast, feature-rich CSV/TSV/delimited file viewer for the command line**
+**A fast, feature-rich CSV/TSV/Excel/delimited file viewer for the command line**
 
 ![test](https://github.com/codechenx/FastTableViewer/workflows/test/badge.svg)
 [![Coverage Status](https://coveralls.io/repos/github/codechenx/FastTableViewer/badge.svg?branch=main)](https://coveralls.io/github/codechenx/FastTableViewer?branch=main)
@@ -28,6 +28,7 @@
 - [Command Line Flags](#command-line-flags)
 - [Key Bindings](#key-bindings)
 - [Features in Detail](#features-in-detail)
+  - [Excel workbooks](#excel-workbooks)
   - [Progressive Loading](#progressive-loading)
   - [Data Types and Sorting](#data-types-and-sorting)
   - [Statistics and Visualization](#statistics-and-visualization)
@@ -45,6 +46,7 @@ ftv brings spreadsheet-like functionality to your terminal with vim-inspired con
 
 - **Spreadsheet interface** - Navigate and view tabular data with frozen headers
 - **Smart parsing** - Automatically detects delimiters (CSV, TSV, custom separators)
+- **Excel workbooks** - Open `.xlsx` and `.xlsm` files and switch between sheets
 - **Progressive loading** - Start viewing large files immediately while they load
 - **Gzip support** - Read compressed files directly
 - **Powerful search** - Find text across all cells with highlighting and regex pattern matching support
@@ -145,6 +147,13 @@ View a TSV file (tab-separated):
 ftv data.tsv
 ```
 
+View an Excel workbook, starting on a particular sheet if you like:
+
+```bash
+ftv report.xlsx
+ftv report.xlsx --sheet Q2
+```
+
 Read from stdin:
 
 ```bash
@@ -177,6 +186,7 @@ ftv file.vcf --skip-prefix "##"
 | Flag | Short | Description |
 |------|-------|-------------|
 | `--separator` | `-s` | Delimiter character (use `\t` for tab) |
+| `--sheet` | | Excel sheet to open first, by name or number (default: the first visible one) |
 | `--lines` | `-n` | Display only first N lines |
 | `--skip-prefix` | | Skip lines starting with prefix (comma-separated) |
 | `--skip-lines` | | Skip first N lines |
@@ -245,6 +255,8 @@ ftv uses vim-inspired keybindings for intuitive navigation.
 | `t` | Toggle column type (String → Number → Date) |
 | `W` | Toggle the current column's width limit |
 | `i` | Show column statistics |
+| `Tab` / `Shift-Tab` | Next / previous sheet of an Excel workbook |
+| `o` | List the sheets of an Excel workbook |
 | `Enter` | Read the full row with wrapped values |
 | `?` | Show help |
 | `Esc` | Close dialogs / clear search |
@@ -271,6 +283,25 @@ Press `c` to choose which columns appear in the table. Use the arrow keys or `j`
 The picker shows each column's original number and name. Hidden columns keep their values, data types, and active filters. The footer shows the hidden count, and the picker marks columns with active filters. Search visits visible columns only.
 
 `--columns` and `--hide-columns` set the initial visibility. They affect only the display. ftv keeps all fields in memory, including fields read from a pipe. Use `c` to restore hidden columns without reloading the input.
+
+### Excel workbooks
+
+ftv opens `.xlsx` and `.xlsm` files. When a workbook has several sheets, their names appear under the table. Press `Tab` or `Shift-Tab` to move between them, or `o` to choose from a list. Each sheet keeps its own filters, search, sort order, hidden columns, and cursor position.
+
+A sheet loads the first time you visit it. You can leave while it loads, and it finishes in the background. `Tab` passes over sheets hidden in Excel. The `o` list marks them `(hidden)` and can open them.
+
+ftv shows the value a cell holds rather than its formatting, so columns sort and summarize correctly:
+
+| In Excel | In ftv |
+|----------|--------|
+| Dates and times | `2024-10-17`, `2024-10-17 15:30:00`, `15:30:00` |
+| `$1,204.50`, `12.5%` | `1204.5`, `0.125` |
+| `00501`, formatted as `00000` | `00501` |
+| Formulas | The result Excel last saved |
+
+`--lines`, `--skip-lines`, `--skip-prefix`, and `--freeze` apply to every sheet. `--columns` and `--hide-columns` apply to the first sheet you open. `--separator` and `--strict` have no effect.
+
+ftv cannot open old `.xls` files, `.xlsb` files, or password-protected workbooks. It cannot read a workbook from a pipe.
 
 ### Progressive Loading
 

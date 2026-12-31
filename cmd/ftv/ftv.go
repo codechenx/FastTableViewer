@@ -7,6 +7,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/rivo/tview"
 	"github.com/spf13/cobra"
 )
 
@@ -29,11 +30,12 @@ func main() {
 		SilenceErrors: true,
 		Use:           "ftv {File_Name}",
 		Version:       "0.9.3",
-		Short:         "Fast table viewer for delimited file in terminal",
+		Short:         "Fast table viewer for delimited files and Excel workbooks in terminal",
 		Run:           runViewer,
 	}
 
 	RootCmd.Flags().StringVarP(&args.Sep, "separator", "s", "", "Delimiter/separator character (use \\t for tab)")
+	RootCmd.Flags().StringVar(&args.Sheet, "sheet", "", "Excel sheet to open first, by name or number")
 	RootCmd.Flags().IntVarP(&args.NLine, "lines", "n", 0, "Display only first N lines")
 	RootCmd.Flags().StringSliceVar(&args.SkipSymbol, "skip-prefix", []string{}, "Skip lines starting with prefix (comma-separated)")
 	RootCmd.Flags().IntVar(&args.SkipNum, "skip-lines", 0, "Skip first N lines")
@@ -52,7 +54,12 @@ func main() {
 // to draw, not a second way to load.
 func runViewer(cmd *cobra.Command, cmdargs []string) {
 	fatalError(checkColumnSelection(args.ShowNum, args.HideNum))
-	src, piped, err := resolveSource(cmdargs)
+	input, piped, err := resolveInput(cmdargs)
+	var intake Intake
+	if err == nil {
+		sheets = input
+		intake, err = sheets.active().prepare()
+	}
 	if errors.Is(err, errNoInput) {
 		stopView()
 		_ = cmd.Help()
@@ -71,40 +78,40 @@ func runViewer(cmd *cobra.Command, cmdargs []string) {
 	if piped {
 		args.FileName = "From Shell Pipe"
 	} else {
-		args.FileName = src.Name
+		args.FileName = intake.Source.Name
 	}
 
-	buf := view.Original()
-	applyFreezeMode(buf, args.Header)
-
-	intake := Intake{Source: src, Config: args.intakeConfig()}
-
+	start := sheets.active()
+	view = start.view
 	if args.AsyncLoad {
-		loadProgressively(intake, buf, piped)
+		loadProgressively(start, intake, piped)
 		return
 	}
-	loadAndShow(intake, buf, piped)
+	loadAndShow(start, intake, piped)
 }
 
-// resolveSource decides where rows come from: the named file, or standard input
+// resolveInput decides where rows come from: the named file, or standard input
 // when something was piped in.
-func resolveSource(cmdargs []string) (Source, bool, error) {
+func resolveInput(cmdargs []string) (*sheetSet, bool, error) {
 	info, err := os.Stdin.Stat()
 	if err != nil {
-		return Source{}, false, err
+		return nil, false, err
 	}
 
 	// A character device on stdin means nothing was piped in, so a file
 	// argument is required.
 	if info.Mode()&os.ModeCharDevice != 0 {
 		if len(cmdargs) < 1 {
-			return Source{}, false, errNoInput
+			return nil, false, errNoInput
 		}
-		src, err := openFileSource(cmdargs[0])
-		return src, false, err
+		input, err := openInput(cmdargs[0], args.Sheet)
+		return input, false, err
 	}
 
-	return pipeSource(os.Stdin), true, nil
+	if args.Sheet != "" {
+		return nil, false, errors.New("--sheet only applies to an Excel workbook, which cannot be piped in")
+	}
+	return singleSheet(pipeSource(os.Stdin)), true, nil
 }
 
 // applyFreezeMode maps the --freeze flag onto the frozen row and column counts.
@@ -127,15 +134,16 @@ func applyFreezeMode(b *Buffer, mode int) {
 }
 
 // loadAndShow loads everything, reporting progress to the console, then draws.
-func loadAndShow(intake Intake, buf *Buffer, piped bool) {
+func loadAndShow(s *sheet, intake Intake, piped bool) {
+	buf := s.view.Original()
 	console := newProgressTracker(intake.Source.Size, true)
 	intake.OnProgress = func(rows int, loaded, total int64) {
-		loadProgress.Set(rows, loaded, total)
+		s.progress.Set(rows, loaded, total)
 		console.update(rows, loaded)
 	}
 
 	err := intake.Into(buf)
-	loadProgress.Finish()
+	s.progress.Finish()
 	console.finish()
 	fatalError(err)
 	fatalError(validateLoadedColumns(buf))
@@ -149,7 +157,8 @@ func loadAndShow(intake Intake, buf *Buffer, piped bool) {
 
 // loadProgressively draws as soon as the first rows land and refreshes while
 // the rest arrive.
-func loadProgressively(intake Intake, buf *Buffer, piped bool) {
+func loadProgressively(s *sheet, intake Intake, piped bool) {
+	buf := s.view.Original()
 	userMovedCursor = false
 
 	ready := make(chan struct{}, 1)
@@ -157,7 +166,7 @@ func loadProgressively(intake Intake, buf *Buffer, piped bool) {
 	var first sync.Once
 
 	intake.OnProgress = func(rows int, loaded, total int64) {
-		loadProgress.Set(rows, loaded, total)
+		s.progress.Set(rows, loaded, total)
 		first.Do(func() { ready <- struct{}{} })
 	}
 
@@ -167,7 +176,7 @@ func loadProgressively(intake Intake, buf *Buffer, piped bool) {
 	select {
 	case <-ready:
 	case err := <-done:
-		loadProgress.Finish()
+		s.progress.Finish()
 		fatalError(err)
 		fatalError(validateLoadedColumns(buf))
 		if exitIfEmpty(buf, piped) {
@@ -181,16 +190,25 @@ func loadProgressively(intake Intake, buf *Buffer, piped bool) {
 	if exitIfEmpty(buf, piped) {
 		return
 	}
-	rows, loaded, total, _ := loadProgress.Snapshot()
-	statusMessage = buildLoadingStatus(rows, loaded, total, 0)
+	statusMessage = s.status()
 	fatalError(drawUI())
 
-	go refreshWhileLoading(done)
+	go refreshWhileLoading(app, s, done, func(err error) {
+		// Only the starting sheet answers to --columns, and only its failure
+		// leaves nothing to show.
+		if err == nil {
+			err = validateLoadedColumns(buf)
+		}
+		fatalError(err)
+	})
 	runApp()
 }
 
-// refreshWhileLoading repaints the table until the load finishes.
-func refreshWhileLoading(done <-chan error) {
+// refreshWhileLoading keeps a sheet's readout current until its load finishes.
+// It runs beside the event loop, so everything it reads of the viewer's state
+// is read inside a queued update, which changes the screen only while that
+// sheet is on it. finished, when set, sees the outcome first.
+func refreshWhileLoading(app *tview.Application, s *sheet, done <-chan error, finished func(error)) {
 	ticker := time.NewTicker(progressRefreshInterval)
 	defer ticker.Stop()
 
@@ -198,55 +216,70 @@ func refreshWhileLoading(done <-chan error) {
 	for {
 		select {
 		case err := <-done:
-			loadProgress.Finish()
-			if err != nil {
-				fatalError(err)
-				return
+			if finished != nil {
+				finished(err)
 			}
-			if err := validateLoadedColumns(view.Original()); err != nil {
-				fatalError(err)
-				return
-			}
-			rows, _, _, _ := loadProgress.Snapshot()
 			app.QueueUpdateDraw(func() {
-				// Column widths and types are only knowable once the rows are
-				// in, and drawUI measured them as soon as the first batch
-				// landed. Measure again, and refresh the readout rather than
-				// leaving the pre-load one on screen.
-				view.MeasureColumns()
-				fileNameStr = buildFileInfoStr()
-
-				row, col := bufferTable.GetSelection()
-				view.SetCursorColumn(view.SourceColumn(col))
-				cursorPosStr = buildCursorPosStr(row, col)
-				updateFooterWithStatus("Loaded " + formatCount(rows) + " rows")
+				s.progress.Finish()
+				if err != nil {
+					failSheet(s, err)
+				} else if sheets.active() == s {
+					showLoaded(s)
+				}
 			})
 			return
 
 		case <-ticker.C:
 			tick++
-			// Widen columns to fit as longer values arrive, rather than
-			// leaving them at whatever the first batch happened to need.
-			remeasure := tick%measureEveryTicks == 0
-
 			app.QueueUpdateDraw(func() {
-				if remeasure {
-					view.MeasureColumns()
-					fileNameStr = buildFileInfoStr()
+				if sheets.active() == s {
+					showLoading(s, tick)
 				}
-				// Keep the cursor on the first row until the user moves it.
-				if !userMovedCursor {
-					row, col := bufferTable.GetSelection()
-					if row != 0 {
-						bufferTable.Select(0, col)
-					}
-				}
-
-				rows, loaded, total, _ := loadProgress.Snapshot()
-				updateFooterWithStatus(buildLoadingStatus(rows, loaded, total, tick))
 			})
 		}
 	}
+}
+
+// showLoading repaints the readout while rows arrive.
+func showLoading(s *sheet, tick int) {
+	// Widen columns to fit as longer values arrive, rather than leaving them
+	// at whatever the first batch happened to need. A sheet comes on screen
+	// before it has any rows, so measure as soon as it does.
+	if tick%measureEveryTicks == 0 || len(view.layouts) == 0 {
+		view.MeasureColumns()
+		fileNameStr = buildFileInfoStr()
+	}
+	keepTopInView()
+
+	rows, loaded, total, _ := s.progress.Snapshot()
+	updateFooterWithStatus(buildLoadingStatus(rows, loaded, total, tick))
+}
+
+// keepTopInView holds the cursor and the scroll at the first row until the user
+// moves. Setting the offset matters even when it is already zero: a table first
+// painted with rows to spare otherwise follows its end as more arrive.
+func keepTopInView() {
+	if userMovedCursor {
+		return
+	}
+	if row, col := bufferTable.GetSelection(); row != 0 {
+		bufferTable.Select(0, col)
+	}
+	_, colOffset := bufferTable.GetOffset()
+	bufferTable.SetOffset(0, colOffset)
+}
+
+// showLoaded repaints once every row is in. Column widths and types are only
+// knowable now, and the table was measured as soon as the first batch landed.
+func showLoaded(s *sheet) {
+	keepTopInView()
+	view.MeasureColumns()
+	fileNameStr = buildFileInfoStr()
+
+	row, col := bufferTable.GetSelection()
+	view.SetCursorColumn(view.SourceColumn(col))
+	cursorPosStr = buildCursorPosStr(row, col)
+	updateFooterWithStatus(s.status())
 }
 
 // exitIfEmpty reports whether there is nothing to show, having said so.
@@ -256,6 +289,10 @@ func exitIfEmpty(b *Buffer, piped bool) bool {
 	b.mu.RUnlock()
 
 	if rowLen > 0 && rowLen-rowFreeze > 0 {
+		return false
+	}
+	// An empty sheet is no reason to leave a workbook that has others.
+	if len(sheets.list) > 1 {
 		return false
 	}
 
