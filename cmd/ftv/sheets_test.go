@@ -394,7 +394,7 @@ func TestSheets_BackgroundLoadLeavesTheScreenAlone(t *testing.T) {
 	}
 
 	v.press(tcell.KeyTab)
-	if text := v.text(); !strings.Contains(text, "late") || !strings.Contains(text, "Loaded 3 rows") {
+	if text := v.text(); !strings.Contains(text, "late") || !strings.Contains(text, "Loaded 2 rows") {
 		t.Errorf("the finished sheet is not shown:\n%s", text)
 	}
 }

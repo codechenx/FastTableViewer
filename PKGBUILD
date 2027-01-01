@@ -9,7 +9,7 @@ url="https://github.com/codechenx/FastTableViewer"
 license=('Apache')
 provides=("${_pkgname}")
 conflicts=("${_pkgname}")
-source=("${url}/releases/download/v${pkgver}/${_pkgname}_${pkgver}_Linux_x86_64.tar.gz")
+source=("${url}/releases/download/v${pkgver}/FastTableViewer_${pkgver}_Linux_x86_64.tar.gz")
 sha256sums=('SKIP')
 
 package() {

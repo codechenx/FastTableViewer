@@ -98,7 +98,7 @@ func (v *ViewState) fileColumnName(file int) string {
 			name = rows[0][file]
 		}
 	})
-	return name
+	return oneLine(name)
 }
 
 // fileColumn describes one column of the file, shown or not.

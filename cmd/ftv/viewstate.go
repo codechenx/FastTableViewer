@@ -666,7 +666,7 @@ func (v *ViewState) measureColumns() {
 		rows = rows[:min(len(rows), header+measureRows)]
 		for _, row := range rows {
 			for c := 0; c < len(widths) && c < len(row); c++ {
-				widths[c] = max(widths[c], runeCount(row[c]))
+				widths[c] = max(widths[c], cellWidth(oneLine(row[c])))
 			}
 		}
 		v.measured = len(rows)
@@ -674,16 +674,40 @@ func (v *ViewState) measureColumns() {
 
 	v.layouts = make([]columnLayout, len(widths))
 	for c, width := range widths {
-		expand := 0
-		if width > maxColumnWidth {
-			// Only a column that had to be cut short benefits from more room.
-			width, expand = maxColumnWidth, 1
+		v.layouts[c] = layoutFor(width)
+	}
+}
+
+// layoutFor returns how to paint a column whose widest value has this width.
+func layoutFor(width int) columnLayout {
+	if width > maxColumnWidth {
+		// Only a column that had to be cut short benefits from more room.
+		return columnLayout{width: maxColumnWidth, expand: 1}
+	}
+	return columnLayout{width: max(width, minColumnWidth)}
+}
+
+// Widen makes columns as wide as their values in the given rows need, and
+// reports whether any was not. A value further down can be longer than all of
+// those measured, as the last of a running number is.
+func (v *ViewState) Widen(rows, cols []int) bool {
+	grew := false
+	for _, col := range cols {
+		file := v.FileColumn(col)
+		if file < 0 || file >= len(v.layouts) || v.layouts[file].expand > 0 {
+			continue
 		}
-		v.layouts[c] = columnLayout{
-			width:  max(width, minColumnWidth),
-			expand: expand,
+		width := 0
+		for _, row := range rows {
+			text, _ := v.Cell(row, col)
+			width = max(width, cellWidth(oneLine(text)))
+		}
+		if width > v.layouts[file].width {
+			v.layouts[file] = layoutFor(width)
+			grew = true
 		}
 	}
+	return grew
 }
 
 // ============================================================

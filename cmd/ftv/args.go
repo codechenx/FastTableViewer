@@ -1,5 +1,11 @@
 package main
 
+import (
+	"fmt"
+	"slices"
+	"unicode/utf8"
+)
+
 // Args struct
 type Args struct {
 	FileName   string
@@ -41,11 +47,23 @@ func (args Args) intakeConfig() IntakeConfig {
 		r = runes[0]
 	}
 
+	// Every line starts with an empty prefix, which a stray comma leaves.
+	prefixes := slices.DeleteFunc(slices.Clone(args.SkipSymbol), func(p string) bool { return p == "" })
+
 	return IntakeConfig{
 		Sep:        r,
-		SkipPrefix: args.SkipSymbol,
+		SkipPrefix: prefixes,
 		SkipLines:  args.SkipNum,
 		MaxLines:   args.NLine,
 		Strict:     args.Strict,
 	}
+}
+
+// checkSeparator rejects a separator of more than one character, since only the
+// first would be used.
+func checkSeparator(sep string) error {
+	if sep != "\\t" && utf8.RuneCountInString(sep) > 1 {
+		return fmt.Errorf("the separator has to be a single character, not %q", sep)
+	}
+	return nil
 }

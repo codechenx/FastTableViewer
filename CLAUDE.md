@@ -8,7 +8,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ```sh
 pixi run go build -o ftv .          # build
-pixi run go test ./...              # all tests (~9s, 217 test funcs)
+pixi run go test ./...              # all tests (~10s, 251 test funcs)
 pixi run go test -race ./...        # what `make test` runs
 pixi run go test -run TestIntake_PreservesRowOrder -v ./...   # single test
 pixi run go build -o ftv ./cmd/ftv   # the command is not at the module root
@@ -26,7 +26,7 @@ Test fixtures live in `data/test/` at the repository root (reached from tests as
 
 ## Architecture
 
-One `package main` in `cmd/ftv/`, ~6.5k lines across 20 non-test files, no subpackages. The command lives in a subdirectory for one reason: `go install` names a binary after its directory, so this is what makes `go install …/cmd/ftv@latest` produce `ftv` rather than `FastTableViewer`. Work flows through five modules, each with a small interface and the complexity behind it.
+One `package main` in `cmd/ftv/`, ~7k lines across 20 non-test files, no subpackages. The command lives in a subdirectory for one reason: `go install` names a binary after its directory, so this is what makes `go install …/cmd/ftv@latest` produce `ftv` rather than `FastTableViewer`. Work flows through five modules, each with a small interface and the complexity behind it.
 
 ```
 ftv.go ──► Intake ──► Buffer ◄── ViewState ◄── ui.go
@@ -44,9 +44,13 @@ ftv.go ──► Intake ──► Buffer ◄── ViewState ◄── ui.go
 - **A `Source` supplies either text or cells.** With `Cells` set, `Into` takes `loadCells` instead of `loadText`: no lines, no separator. Type detection and the final report are shared. `loadCells` also sets `Buffer.pad` to blank, ignores `Strict`, and drops blank rows above the header while keeping later gaps. `SkipLines` counts blank rows too, so that its numbers are the ones Excel shows.
 - **`IntakeConfig`** is an immutable snapshot built by `Args.intakeConfig()`. Intake never writes to it, so loading twice behaves identically.
 - **Parsing preserves input order.** Lines are batched (`intakeBatchSize`), parsed in parallel across up to 8 workers, then appended in input order. The previous pipeline fed a worker pool and appended in *completion* order, scrambling most rows of every file — `TestIntake_PreservesRowOrder*` guards against regressing this.
-- **Separator resolution:** explicit `Config.Sep` → `.csv`/`.tsv` suffix → `sepDetect` over the first 10 surviving lines → error. `sepDetecor.sepDetect` in `sepDector.go` (the typo is in both the filename and the type) is deep: `[]string → rune` over ~200 lines of scored heuristics.
+- **Separator resolution:** explicit `Config.Sep` → `.csv`/`.tsv` suffix → `sepDetect` over the first 10 surviving lines → error. The suffix counts in any case and before `.gz`, and is a hint: if the header has none of that separator and another common one divides every sampled line alike, `sepFromHint` takes that one, because Excel writes semicolons where decimals take a comma. `sepDetecor.sepDetect` in `sepDector.go` (the typo is in both the filename and the type) is deep: `[]string → rune` over ~200 lines of scored heuristics.
 - **Detection is deliberately tolerant, and must stay that way** (issue #25). It counts separators *outside* quotes, skips blank lines, draws candidates from every sampled line rather than only the first, and scores on how much of the sample agrees on a column count. Requiring every line to agree exactly meant one quoted separator, one hand-pasted column or one blank line rejected every candidate and the file would not open. The guard against guessing is that a separator must recur across lines, not that it must be perfectly regular.
+- **A list of single values has no separator.** When every line is one number, date or time, `isList` keeps `3.14` and `2024-01-02` whole rather than splitting them at their own punctuation.
 - `lineFeed` applies the skip rules once for every source, with its own countdown. It reads `scanner.Bytes()` and matches skip prefixes against precomputed `[][]byte`, so filtering a line allocates nothing.
+- **A row may span lines, when a quoted field holds line breaks.** `wholeRow` joins them, but only if the field is properly closed within `intakeScanBuffer`. Otherwise the first line is a row by itself, so a stray quote swallows nothing. What closes a field depends on the separator, which is why `sample` settles it first and leaves the lines to be read again.
+- **A stray quote does not take in the rest of its row.** The CSV reader runs an unclosed quoted field on over the separators after it. `withoutStrayQuotes` reads a row again that came out shorter than the header, and splits it plainly if its quotes are broken and that gives the width of the header.
+- **Loading is sensitive to work per line.** `quoteWatch` exists so that a file without quotes is not searched for them line by line, and `splitFieldsInto` has to stay small enough to inline: one more branch in it cost 10% of a load. Time a large file, such as 1.5M rows, after changing either.
 - **A batch costs a handful of allocations, not one per row.** Lines accumulate as bytes and become a single string per batch, from which each line and then each field is a substring; each worker carves its rows' `[]string` from one block. Rows come back with `cap == len` deliberately, so widening one (`resizeColUnsafe` padding a short row) reallocates instead of writing over the next row's storage. Changing this is how you reintroduce 1.2M allocations per load.
 - **Progress is reported on a clock as well as per N rows**, and a partial batch is flushed when a report is due. A row-count trigger alone goes silent on a slow stream — a pipe delivering fewer rows than the interval never reports, and never renders, until its producer closes.
 
@@ -72,7 +76,7 @@ Every input is a `sheetSet`; a text file or a pipe is a set of one, so there is 
 
 `Buffer` holds `cont [][]string` plus per-column types and freeze counts. **Every method takes the lock it needs**, so the loading goroutine and the tview event loop can both hold one; callers never need to know which operations are concurrency-safe. Keep it that way when adding methods, and never call one locked method from inside another (`sync.RWMutex` is not reentrant — read fields directly instead, as `SortBy` does). `withRows` lends the rows out under the lock, so what it is given must not call back into the buffer.
 
-`SortBy(col, desc)` is the only sort entry point. It looks up the column's type and orders accordingly, parsing each cell once, so nothing outside switches on type. A text column holding nothing but clock times is ordered by time, because text order puts `160:00:00` before `96:30:00`.
+`SortBy(col, desc)` is the only sort entry point. It looks up the column's type and orders accordingly, parsing each cell once, so nothing outside switches on type. A value that is missing or does not parse goes last in both directions. A text column holding nothing but clock times is ordered by time, because text order puts `160:00:00` before `96:30:00`.
 
 **A row may be shorter than the table.** Text rows are padded with `NaN`, but a workbook's are stored as short as the file has them: padding them let one value in a sheet's last column take over a gigabyte. Read a cell through `cellAt`, which gives a missing one as blank.
 
@@ -98,6 +102,7 @@ Owns the filters, the sort, the search and its matches, which columns are shown 
 `colTypeStr|colTypeFloat|colTypeDate`, with one registry entry per type in `columnTypes` carrying its display name and its parser. Detection, ordering and filter comparisons all go through that same parser, so they cannot disagree.
 
 - `parseNumeric` and `parseDate` are the single authorities; `isNumericValue`/`parseNumericValueFast`/`isDateValue`/`parseDateValueFast` are thin views on them.
+- **A date column is read one way throughout.** `03/04/2024` fits both orders, so `Buffer.dateType` lets the first value that fits only one settle it, and `colTypeDayFirst` is the day-first parser under the same name, "Date". It looks at the whole column rather than the sample, but stops at the first value that settles it or is written without slashes.
 - `isMissing` is the one list of spellings that carry no value, whatever their capitals. `NaN` has to be on it: it would parse as a number, and nothing orders against it.
 - `dateFormats` is the one layout table. `parseDate`'s fast-path guard admits separators *or* letters, so month-name layouts stay eligible.
 - Commas must form valid thousands groups (`1,234.56` parses, `1,2,3` does not); underscores are free-form digit separators.
@@ -117,8 +122,8 @@ Comparison operators (`>`, `<`, `>=`, `<=`) use the column type's parser, so dat
 
 - **Numbers are read with `parseNumeric`**, never another parser. The statistics used the `stats` package's own, which counted `1,234` as missing and let the `NaN` that pads a short row turn the mean and the sum into `NaN`.
 - `ranked` is the one frequency ordering, ties broken by value so runs agree, and `calculateMode` breaks ties the same way.
-- Both plots are horizontal bars drawn by `barChart`, bounded by `chartLabelWidth`/`chartBarWidth` so they fit the panel's pane. A line through the values, as asciigraph drew, says nothing about a frequency distribution.
-- `formatStat` keeps whole numbers whole rather than reporting a minimum of "25.0000".
+- Both plots are horizontal bars drawn by `barChart`, bounded by `chartWidth` so they fit the panel's pane on a standard terminal, and the bars give way to long labels and counts. Cut a text label, never a number: `binLabels` uses an exponent instead. A line through the values, as asciigraph drew, says nothing about a frequency distribution.
+- `formatStat` keeps whole numbers whole rather than reporting a minimum of "25.0000", and keeps four digits of a small one rather than reporting zero. `summariseNumbers` therefore clears what rounding leaves of a sum or a deviation that is really zero.
 
 A dialog sizes itself with `panelHeight` and pads with `backdrop()` rather than `nil`: a nil Flex item paints nothing, so the table showed through around a panel.
 
@@ -137,9 +142,13 @@ Callers say what happened, with `foot.say`, and nothing else. The file, the coun
 
 **The table is virtual.** `bufferContent` in `content.go` implements tview's `TableContent`, so cells are built only as they are painted, and it is the single place header styling, zebra striping, match highlighting, filter markers, alignment and truncation are decided. The palette lives in one `var` block at the top of that file.
 
-Column width and alignment come from `ViewState.Layout`. Widths are measured from the header and up to `measureRows` values, and alignment follows the column's type: a column asks for the width its content needs, numbers and dates align right, and only a column truncated by `maxColumnWidth` takes a share of leftover width. Every column used to get an equal share, so a two-character number sat in a seventeen-character field. **Measurement has to be repeated as rows arrive** — `drawUI` runs as soon as the first batch lands, so measuring only there sizes every column from about ten rows; `RowsArrived` measures until it has a full sample, and `EndLoad` once more. There is deliberately no full-table painter: materialising every cell cost roughly 1.7KB per row, so a 48MB file needed about 2GB and a third of a second per repaint, and the UI could not keep up with a load. Nothing needs to repaint after a state change — tview redraws after each event and pulls what it needs.
+Column width and alignment come from `ViewState.Layout`. Widths are measured from the header and up to `measureRows` values, and alignment follows the column's type: a column asks for the width its content needs, numbers and dates align right, and only a column truncated by `maxColumnWidth` takes a share of leftover width. tview hands that share out without saying how much it is, so `paintedWidth` works it out to cut the text in the right place. Widths are in screen cells (`cellWidth`), never characters: Chinese, Japanese and Korean ones take two. Every column used to get an equal share, so a two-character number sat in a seventeen-character field. **Measurement has to be repeated as rows arrive** — `drawUI` runs as soon as the first batch lands, so measuring only there sizes every column from about ten rows; `RowsArrived` measures until it has a full sample, and `EndLoad` once more. There is deliberately no full-table painter: materialising every cell cost roughly 1.7KB per row, so a 48MB file needed about 2GB and a third of a second per repaint, and the UI could not keep up with a load. Nothing needs to repaint after a state change — tview redraws after each event and pulls what it needs.
 
-`placeCursor` puts the table's cursor where the view has it on each tick, and until the user moves it holds both the cursor and the scroll offset at the top. tview follows the end of a table that was first painted with rows to spare, which otherwise leaves the cursor on row one and the last rows on screen.
+`placeCursor` puts the table's cursor where the view has it on each tick, and until the user moves it holds both the cursor and the scroll offset at the top.
+
+`dataTable` wraps the table to paint it, and paints again when the first paint shows something to put right, since only then is it known which rows and columns fit. `Widen` makes room for a value longer than those measured, which running numbers soon are. A column cut by the edge of the window aligns left, because tview drops the *start* of what aligns right, and `123456789` read `89…`. The frozen column is let go if it leaves no room for the cursor's. It also selects the cursor's cell and sets the offset on every paint: tview keeps the cursor on screen only on the paint that follows a move, and otherwise follows the end of a table last painted with its end on screen.
+
+**Clicks need care, since a click moves the focus and with it the keys.** The main page ignores the mouse while a dialog is open, and the statistics panel ignores clicks around itself. In the table, a click on no cell arrives as row or column -1 and is dropped, and a second quick click arrives as a double click and is treated as a single one.
 
 `init.go` holds what is left at package level: the tview handles, `sheets`, `view`, `args`, `debug`, `foot`, and the input state for recognising `gg` (a timestamp, checked on the event loop — the flag it replaced was cleared by a timer goroutine).
 

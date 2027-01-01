@@ -170,6 +170,27 @@ func lineCSVParse(s string, sep rune) ([]string, error) {
 	return result, err
 }
 
+// withoutStrayQuotes reads a line again that came out short of cols fields. A
+// quote that opens a field and is never properly closed takes in the separators
+// after it, so if that happened and the line has cols fields without it, those
+// are returned instead.
+func withoutStrayQuotes(line string, sep rune, fields []string, cols int) []string {
+	sepText := string(sep)
+	if open, valid := endsInQuotes([]byte(line), []byte(sepText), false); !open && valid {
+		return fields
+	}
+	plain := strings.Split(line, sepText)
+	if len(plain) != cols {
+		return fields
+	}
+	for i, field := range plain {
+		if len(field) > 1 && field[0] == '"' && field[len(field)-1] == '"' {
+			plain[i] = strings.ReplaceAll(field[1:len(field)-1], `""`, `"`)
+		}
+	}
+	return plain
+}
+
 // hasQuotes reports whether a line needs the full CSV parser.
 func hasQuotes(s string) bool {
 	for i := 0; i < len(s); i++ {
@@ -187,6 +208,9 @@ func hasQuotes(s string) bool {
 // The row is returned with its capacity equal to its length, so widening it
 // later (when a longer row grows the table) reallocates rather than writing
 // over the next row's storage.
+//
+// It compares single bytes, so sep has to be ASCII. It is kept small enough to
+// be inlined, which a large load can tell.
 func splitFieldsInto(s string, sep rune, block []string) (row, out []string) {
 	start := len(block)
 	begin := 0
@@ -219,7 +243,7 @@ func openFileSource(fn string) (Source, error) {
 
 	src := Source{Name: fn, Reader: file, Size: info.Size(), Close: file.Close}
 
-	if strings.HasSuffix(fn, ".gz") {
+	if strings.HasSuffix(strings.ToLower(fn), ".gz") {
 		gz, err := gzip.NewReader(file)
 		if err != nil {
 			_ = file.Close()

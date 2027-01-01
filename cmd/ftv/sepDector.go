@@ -16,28 +16,79 @@ type sepDetecor struct {
 // 4. Better validation logic
 
 func (sd *sepDetecor) sepDetect(s []string) rune {
-	// A blank line holds none of every candidate, so counting it rejected
-	// every separator outright.
+	lines := withoutBlankLines(s)
+	if len(lines) < 1 {
+		return 0
+	}
+
+	// Fast path: Check common separators first (99% of cases)
+	if sep := sd.commonSeparator(lines); sep != 0 {
+		return sep
+	}
+
+	if sd.isList(lines) {
+		return '\t' // none of them holds one, so each is a single column
+	}
+
+	// Fallback: Analyze all potential separators
+	return sd.detectBestSeparator(lines)
+}
+
+// isList reports whether every line, save perhaps a title at the top, is one
+// number, date or time. The punctuation within those separates nothing. A comma
+// may, so lines that hold one are left to be weighed up.
+func (sd *sepDetecor) isList(lines []string) bool {
+	found := false
+	for i, line := range lines {
+		value := strings.TrimSpace(line)
+		_, number := parseNumeric(value)
+		_, clock := parseClock(value)
+		switch {
+		case strings.ContainsAny(line, ",\t|;"):
+			return false
+		case number || clock || isDateValue(value):
+			found = true
+		case i > 0 && !isMissing(value):
+			return false
+		}
+	}
+	return found
+}
+
+// sepFromHint returns the separator that a file's name promises, unless the
+// header has none of it and another common one divides every line alike. Where
+// decimals take a comma, Excel puts semicolons in a .csv file.
+func (sd *sepDetecor) sepFromHint(s []string, hint rune) rune {
+	lines := withoutBlankLines(s)
+	if len(lines) > 0 && countRuneOutsideQuotes(lines[0], hint) == 0 {
+		if sep := sd.commonSeparator(lines); sep != 0 {
+			return sep
+		}
+	}
+	return hint
+}
+
+// commonSeparator returns the common separator that every line has the same
+// number of, or 0.
+func (sd *sepDetecor) commonSeparator(lines []string) rune {
+	for _, sep := range []rune{',', '\t', '|', ';'} {
+		if sd.isValidSeparator(lines, sep) {
+			return sep
+		}
+	}
+	return 0
+}
+
+// withoutBlankLines leaves out the lines that say nothing about a separator. A
+// blank one holds none of every candidate, so counting it rejected them all.
+func withoutBlankLines(s []string) []string {
 	lines := make([]string, 0, len(s))
 	for _, line := range s {
 		if strings.TrimSpace(line) != "" {
 			lines = append(lines, line)
 		}
 	}
-	if len(lines) < 1 {
-		return 0
-	}
-
-	// Fast path: Check common separators first (99% of cases)
-	commonSeps := []rune{',', '\t', '|', ';'}
-	for _, sep := range commonSeps {
-		if sd.isValidSeparator(lines, sep) {
-			return sep
-		}
-	}
-
-	// Fallback: Analyze all potential separators
-	return sd.detectBestSeparator(lines)
+	return lines
 }
 
 // Fast validation: Check if a separator is valid for all lines

@@ -132,13 +132,14 @@ func (s *sheet) prepare() (Intake, error) {
 // status says how far the sheet's load has come, in full and cut short.
 func (s *sheet) status(now time.Time) (full, short string) {
 	rows, loaded, total, _ := s.progress.Snapshot()
+	dataRows := max(rows-s.view.headerRows(), 0) // as the count beside it has them
 	switch {
 	case s.view.Loading():
-		return loadingStatus(rows, loaded, total, int(now.UnixMilli()/progressRefreshInterval.Milliseconds()))
+		return loadingStatus(dataRows, loaded, total, int(now.UnixMilli()/progressRefreshInterval.Milliseconds()))
 	case rows == 0:
 		return emptySheetStatus, emptySheetStatus
 	}
-	full = "Loaded " + formatCount(rows) + " rows"
+	full = "Loaded " + formatCount(dataRows) + " rows"
 	return full, full
 }
 
@@ -174,7 +175,6 @@ func showSheet(index int) {
 	s := sheets.active()
 	view = s.view
 
-	bufferTable.SetFixed(view.Freeze())
 	foot.say("%s", s.news)
 	s.news = ""
 	bufferTable.Select(view.Cursor())
