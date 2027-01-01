@@ -2,10 +2,12 @@ package main
 
 import (
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -1453,5 +1455,383 @@ func TestColumnSelectionWaitsForWiderStreamRows(t *testing.T) {
 	args.HideNum = []int{1, 2, 3}
 	if err := validateLoadedColumns(view.Original()); err == nil {
 		t.Fatal("all columns hidden at EOF")
+	}
+}
+
+// captureFatal returns what f prints, with fatalError kept from exiting.
+func captureFatal(t *testing.T, f func()) string {
+	t.Helper()
+	reader, writer, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		_ = reader.Close()
+		_ = writer.Close()
+	}()
+	oldStdout, oldDebug := os.Stdout, debug
+	os.Stdout, debug = writer, true
+	defer func() { os.Stdout, debug = oldStdout, oldDebug }()
+	f()
+	if err := writer.Close(); err != nil {
+		t.Fatal(err)
+	}
+	output, err := io.ReadAll(reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(output)
+}
+
+// closingScreen marks in the output when the terminal is handed back.
+type closingScreen struct{ tcell.SimulationScreen }
+
+func (s closingScreen) Fini() {
+	fmt.Print("<screen closed>")
+	s.SimulationScreen.Fini()
+}
+
+// What is printed while the viewer still has the terminal goes to its own
+// screen and vanishes with it, so ftv seemed to quit for no reason.
+func TestFatalErrorIsPrintedAfterTheScreenCloses(t *testing.T) {
+	initView()
+	app.SetScreen(closingScreen{tcell.NewSimulationScreen("UTF-8")})
+	output := captureFatal(t, func() { fatalError(errors.New("the reason")) })
+	closed, reason := strings.Index(output, "<screen closed>"), strings.Index(output, "the reason")
+	if closed < 0 || reason < closed {
+		t.Errorf("the reason was not printed after the screen closed: %q", output)
+	}
+}
+
+// ============================================================
+// Excel workbooks and their sheets
+// ============================================================
+
+// tview follows the end of a table that was first painted with rows to spare,
+// which left a sheet showing its last rows with the cursor on its first.
+func TestLoadingKeepsTheTopInViewUntilTheCursorMoves(t *testing.T) {
+	release := make(chan []string)
+	v := startViewer(t, &sheetSet{list: []*sheet{
+		fixedSheet("First", []string{"a"}, []string{"1"}),
+		slowSheet("Slow", release, io.EOF),
+	}})
+	v.press(tcell.KeyTab)
+	release <- []string{"header"} // frozen, so always on screen
+	for i := 1; i < intakeDetectLines; i++ {
+		release <- []string{"early"}
+	}
+	v.waitFor("the first rows", func() bool { return visibleRows() == intakeDetectLines })
+	v.waitFor("the footer to count them", func() bool { return strings.Contains(fileNameStr, "9×1") })
+	for i := 0; i < 500; i++ {
+		release <- []string{"later"}
+	}
+	close(release)
+	v.waitLoaded("Slow")
+	if text := v.text(); !strings.Contains(text, "early") {
+		t.Errorf("the table scrolled away from the top:\n%s", text)
+	}
+}
+
+// The strip of sheet names took the focus when clicked and answers to no keys,
+// so not even q worked afterwards.
+func TestSheets_ClickingTheStripLeavesTheKeyboardWorking(t *testing.T) {
+	v := startViewer(t, openTestWorkbook(t, ""))
+	const x, y = 60, 28
+	if row := strings.Split(v.text(), "\n")[y]; !strings.Contains(row, "[Summary]") {
+		t.Fatalf("the strip is not on row %d: %q", y, row)
+	}
+	v.screen.InjectMouse(x, y, tcell.Button1, tcell.ModNone)
+	v.screen.InjectMouse(x, y, tcell.ButtonNone, tcell.ModNone)
+	v.screen.InjectKey(tcell.KeyRune, 'j', tcell.ModNone)
+	v.waitFor("j to move the cursor", func() bool { row, _ := bufferTable.GetSelection(); return row == 1 })
+}
+
+// Every row was filled out to the widest, so one value in Excel's last column
+// took a small sheet to over a gigabyte.
+func TestWorkbook_AStrayCellDoesNotWidenEveryRow(t *testing.T) {
+	const rows = 2000
+	for _, stray := range []int{1, rows} {
+		var xml strings.Builder
+		for r := 1; r <= rows; r++ {
+			fmt.Fprintf(&xml, `<row r="%d"><c r="A%d"><v>%d</v></c>`, r, r, r)
+			if r == stray {
+				fmt.Fprintf(&xml, `<c r="XFD%d"><v>7</v></c>`, r)
+			}
+			xml.WriteString(`</row>`)
+		}
+		book, err := openWorkbook(writeWorkbook(t, map[string]string{"xl/worksheets/sheet1.xml": sheetXML(xml.String())}))
+		if err != nil {
+			t.Fatal(err)
+		}
+		src, err := book.source(0)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		var before, after runtime.MemStats
+		runtime.GC()
+		runtime.ReadMemStats(&before)
+		b := createNewBuffer()
+		if err := (Intake{Source: src}).Into(b); err != nil {
+			t.Fatal(err)
+		}
+		runtime.GC()
+		runtime.ReadMemStats(&after)
+		_ = book.Close()
+
+		if held := (int64(after.HeapAlloc) - int64(before.HeapAlloc)) >> 20; held > 20 {
+			t.Errorf("stray cell in row %d: %d rows hold %d MB", stray, rows, held)
+		}
+		if last := b.getCol(maxSheetCols - 1); len(last) != rows || last[stray-1] != "7" || last[rows/2] != "" {
+			t.Errorf("stray cell in row %d: the last column is wrong", stray)
+		}
+	}
+}
+
+// A workbook row is kept as short as the file has it, so a missing cell has to
+// be found as the blank it shows.
+func TestWorkbook_MissingCellsMatchAsBlanks(t *testing.T) {
+	b := createNewBuffer()
+	rows := cellsSource([]string{"name", "note"}, []string{"a", "x"}, []string{"b"}, []string{}, []string{"c", "y"})
+	if err := (Intake{Source: rows}).Into(b); err != nil {
+		t.Fatal(err)
+	}
+	blank := MatchSpec{Query: "^$", Operator: opRegex}
+	if got := b.filterByColumn(1, blank).getCol(0); !reflect.DeepEqual(got, []string{"name", "b", ""}) {
+		t.Errorf("rows with a blank note = %q", got)
+	}
+	if got, want := performSearch(b, blank), []SearchResult{{3, 0}, {2, 1}, {3, 1}}; !reflect.DeepEqual(got, want) {
+		t.Errorf("blank cells = %v, want %v", got, want)
+	}
+}
+
+// Tags are not matched up while reading, so a closing tag with no opening one
+// reached a cell in column -1, and a second one overwrote the cell before it.
+func TestXlsx_StrayClosingCellTagIsAnError(t *testing.T) {
+	for name, cells := range map[string]string{
+		"before any cell": `<v>1</v></c>`,
+		"after a cell":    `<c r="A1"><v>1</v></c><v>2</v></c>`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			fn := writeWorkbook(t, map[string]string{"xl/worksheets/sheet1.xml": sheetXML(`<row r="1">` + cells + `</row>`)})
+			if rows, err := readSheet(t, fn, 0); err == nil || !strings.Contains(err.Error(), "damaged") {
+				t.Errorf("rows = %q, error = %v, want one saying the file is damaged", rows, err)
+			}
+		})
+	}
+}
+
+// startingSheet is a sheet with enough rows to come on screen, which then fails
+// when release is closed.
+func startingSheet() (s *sheet, release chan []string) {
+	release = make(chan []string, intakeDetectLines)
+	for i := 0; i < intakeDetectLines; i++ {
+		release <- []string{"1"}
+	}
+	return slowSheet("Bad", release, errors.New("cell A99: damaged")), release
+}
+
+// A failure of the sheet ftv started on closed the program, whichever sheet was
+// being read by then.
+func TestSheets_FailedStartingSheetLeavesTheOthersOpen(t *testing.T) {
+	bad, release := startingSheet()
+	v := startViewerWhileLoading(t, &sheetSet{list: []*sheet{bad, fixedSheet("Good", []string{"a"}, []string{"1"}, []string{"2"})}})
+	v.press(tcell.KeyTab)
+	v.waitLoaded("Good")
+	close(release)
+	v.waitFor("the failed sheet to be dropped", func() bool { return bad.view == nil })
+	v.press('j')
+	v.on(func() {
+		if row, _ := bufferTable.GetSelection(); sheets.active().name != "Good" || row != 1 {
+			t.Errorf("on %q row %d, want Good row 1", sheets.active().name, row)
+		}
+	})
+
+	// It is still listed, and says why when it is chosen again.
+	v.press(tcell.KeyTab)
+	v.waitFor("the error", func() bool { return sheets.active().name == "Good" && strings.Contains(v.painted(), "damaged") })
+}
+
+func TestSheets_FailedStartingSheetAloneEndsTheViewer(t *testing.T) {
+	bad, release := startingSheet()
+	output := captureFatal(t, func() {
+		v := startViewerWhileLoading(t, &sheetSet{list: []*sheet{bad}})
+		close(release)
+		select {
+		case <-v.stopped:
+		case <-time.After(5 * time.Second):
+			t.Error("the viewer is still running with nothing to show")
+		}
+	})
+	if !strings.Contains(output, "damaged") {
+		t.Errorf("the reason is missing: %q", output)
+	}
+}
+
+// --columns can only be checked against the whole sheet, by which time the
+// viewer is running.
+func TestSheets_AColumnThatNeverArrivesEndsTheViewer(t *testing.T) {
+	release := make(chan []string, intakeDetectLines)
+	for i := 0; i < intakeDetectLines; i++ {
+		release <- []string{"1"}
+	}
+	output := captureFatal(t, func() {
+		v := startViewerWhileLoading(t, &sheetSet{list: []*sheet{slowSheet("Data", release, io.EOF)}})
+		v.on(func() { args.ShowNum = []int{9} })
+		close(release)
+		select {
+		case <-v.stopped:
+		case <-time.After(5 * time.Second):
+			t.Error("the viewer accepted a column that does not exist")
+		}
+	})
+	if !strings.Contains(output, "9") {
+		t.Errorf("the message does not name the column: %q", output)
+	}
+}
+
+// The readout of a sheet still loading repaints the footer fifty times a
+// second, so an error there was gone before it could be read.
+func TestSheets_ErrorStaysUntilTheUserActs(t *testing.T) {
+	release := make(chan []string)
+	defer close(release)
+	v := startViewer(t, &sheetSet{list: []*sheet{
+		fixedSheet("First", []string{"a"}, []string{"1"}),
+		slowSheet("Slow", release, io.EOF),
+		{name: "Gone", open: func() (Source, error) { return Source{}, errors.New("sheet Gone: missing") }},
+	}})
+	v.press(tcell.KeyTab)
+	loading := func() bool { return strings.Contains(v.painted(), "0 rows") }
+	v.waitFor("the loading readout", loading)
+	for name, act := range map[string]func(){
+		"a key": func() { v.press('j') },
+		"a click": func() {
+			v.screen.InjectMouse(1, 1, tcell.Button1, tcell.ModNone)
+			v.screen.InjectMouse(1, 1, tcell.ButtonNone, tcell.ModNone)
+		},
+	} {
+		v.press(tcell.KeyTab)
+		time.Sleep(5 * progressRefreshInterval)
+		if text := v.text(); !strings.Contains(text, "missing") {
+			t.Errorf("the error did not stay:\n%s", text)
+		}
+		act()
+		v.waitFor("the loading readout to return after "+name, func() bool {
+			return loading() && !strings.Contains(v.painted(), "missing")
+		})
+	}
+}
+
+// The footer's three texts share one line, and the file name and position were
+// painted over the ends of a long error.
+func TestSheets_LongErrorIsShownWhole(t *testing.T) {
+	const message = "sheet Results [2024]: cell AB1204: refers to text 51873, which the workbook does not hold"
+	v := startViewer(t, &sheetSet{list: []*sheet{
+		fixedSheet("First", []string{"a"}, []string{"1"}),
+		{name: "Gone", open: func() (Source, error) { return Source{}, errors.New(message) }},
+	}})
+	v.on(func() { v.screen.SetSize(80, 24) })
+	v.press(tcell.KeyTab)
+	if text := v.text(); !strings.Contains(strings.Join(strings.Fields(text), " "), message) {
+		t.Errorf("the error is cut off:\n%s", text)
+	}
+}
+
+// Lap times a few hundredths apart all showed the same.
+func TestCellStyle_ShowsFractionsOfASecond(t *testing.T) {
+	for _, tt := range []struct {
+		name string
+		id   int
+		code string
+		raw  string
+		want string
+	}{
+		{"as entered", 164, "mm:ss.00", "9.6597222222222E-4", "00:01:23.46"},
+		{"beyond what the format shows", 164, "mm:ss.0", "9.6592592592593E-4", "00:01:23.456"},
+		{"built-in", 47, "", "9.6597222222222E-4", "00:01:23.46"},
+		{"elapsed", 164, "[s].00", "9.6597222222222E-4", "00:01:23.46"},
+		{"with a date", 164, "yyyy-mm-dd hh:mm:ss.000", "45582.64583912037", "2024-10-17 15:30:00.5"},
+		{"whole seconds", 164, "mm:ss.00", "9.6064814814815E-4", "00:01:23"},
+		{"rounds up to the next minute", 164, "mm:ss.000", "6.9443981481481E-4", "00:01:00"},
+		{"not when the format leaves them out", 164, "h:mm:ss", "9.6597222222222E-4", "00:01:23"},
+	} {
+		if got := parseCellStyle(tt.id, tt.code).render(tt.raw, false); got != tt.want {
+			t.Errorf("%s: %q = %q, want %q", tt.name, tt.code, got, tt.want)
+		}
+	}
+}
+
+func TestSortBy_TimesAreOrderedByTime(t *testing.T) {
+	for name, tt := range map[string]struct{ in, want []string }{
+		"durations of 100 hours and more": {
+			[]string{"96:30:00", "160:00:00", "", "08:00:00", "174:00:00"},
+			[]string{"", "08:00:00", "96:30:00", "160:00:00", "174:00:00"},
+		},
+		"dates within one second": {
+			[]string{"2024-10-17 15:30:00.5", "2024-10-17 15:30:00.25", "2024-10-17 15:30:00"},
+			[]string{"2024-10-17 15:30:00", "2024-10-17 15:30:00.25", "2024-10-17 15:30:00.5"},
+		},
+		"anything else in the column leaves it text": {
+			[]string{"96:30:00", "160:00:00", "late"},
+			[]string{"160:00:00", "96:30:00", "late"},
+		},
+		"minutes past 59 are not a time": {
+			[]string{"9:75:00", "10:75:00"},
+			[]string{"10:75:00", "9:75:00"},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			rows := [][]string{{"time"}}
+			for _, value := range tt.in {
+				rows = append(rows, []string{value})
+			}
+			b, err := createNewBufferWithData(rows, true)
+			if err != nil {
+				t.Fatal(err)
+			}
+			b.detectAllColumnTypes()
+			b.SortBy(0, false)
+			if got := b.getCol(0)[1:]; !reflect.DeepEqual(got, tt.want) {
+				t.Errorf("ascending = %q\nwant        %q", got, tt.want)
+			}
+			b.SortBy(0, true)
+			slices.Reverse(tt.want)
+			if got := b.getCol(0)[1:]; !reflect.DeepEqual(got, tt.want) {
+				t.Errorf("descending = %q\nwant         %q", got, tt.want)
+			}
+		})
+	}
+}
+
+// Counting began at the first row with content, so the number of the row above
+// the header, as Excel shows it, skipped the header too.
+func TestWorkbook_SkipLinesCountsFromExcelsFirstRow(t *testing.T) {
+	b := createNewBuffer()
+	rows := cellsSource([]string{}, []string{"Report title"}, []string{}, []string{"name"}, []string{"1"})
+	if err := (Intake{Source: rows, Config: IntakeConfig{SkipLines: 3}}).Into(b); err != nil {
+		t.Fatal(err)
+	}
+	if got := b.getCol(0); !reflect.DeepEqual(got, []string{"name", "1"}) {
+		t.Errorf("rows = %q, want the header in row 4 first", got)
+	}
+}
+
+// Formats made only of a weekday or an era year use letters of their own, and
+// showed the serial number.
+func TestCellStyle_EastAsianDateLetters(t *testing.T) {
+	for code, want := range map[string]string{
+		"[$-804]aaaa;@":       "2024-10-17",
+		"aaa":                 "2024-10-17",
+		"[$-411]ge":           "2024-10-17",
+		`[$-411]ggge"年"`:      "2024-10-17",
+		"General":             "45582",
+		"+General;-General;0": "45582",
+		`General" age"`:       "45582",
+		"0.00E+00":            "45582",
+		"#,##0 Ga":            "45582",
+	} {
+		if got := parseCellStyle(164, code).render("45582", false); got != want {
+			t.Errorf("%s = %q, want %q", code, got, want)
+		}
 	}
 }

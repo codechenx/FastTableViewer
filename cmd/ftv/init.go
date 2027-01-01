@@ -23,6 +23,7 @@ var (
 	statusMessage string // footer centre
 	fileNameStr   string // footer left
 	cursorPosStr  string // footer right
+	footerNotice  string // takes the whole footer until a key or a click
 
 	userMovedCursor bool      // whether to keep the cursor pinned while loading
 	lastGPress      time.Time // for recognising "gg"
@@ -49,6 +50,7 @@ func initView() {
 	statusMessage = ""
 	fileNameStr = ""
 	cursorPosStr = ""
+	footerNotice = ""
 }
 
 // stop UI

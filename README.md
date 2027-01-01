@@ -295,11 +295,12 @@ ftv shows the value a cell holds rather than its formatting, so columns sort and
 | In Excel | In ftv |
 |----------|--------|
 | Dates and times | `2024-10-17`, `2024-10-17 15:30:00`, `15:30:00` |
+| Durations, and times formatted with fractions of a second | `160:00:00`, `00:01:23.46` |
 | `$1,204.50`, `12.5%` | `1204.5`, `0.125` |
 | `00501`, formatted as `00000` | `00501` |
 | Formulas | The result Excel last saved |
 
-`--lines`, `--skip-lines`, `--skip-prefix`, and `--freeze` apply to every sheet. `--columns` and `--hide-columns` apply to the first sheet you open. `--separator` and `--strict` have no effect.
+`--lines`, `--skip-lines`, `--skip-prefix`, and `--freeze` apply to every sheet. `--skip-lines` counts from Excel's row 1, blank rows included: if the header is in row 4, use `--skip-lines 3`. `--columns` and `--hide-columns` apply to the first sheet you open. `--separator` and `--strict` have no effect.
 
 ftv cannot open old `.xls` files, `.xlsb` files, or password-protected workbooks. It cannot read a workbook from a pipe.
 

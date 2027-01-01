@@ -13,12 +13,11 @@ import (
 // print fatal error and force quite app
 func fatalError(err error) {
 	if err != nil {
+		// Close the viewer's screen first: anything printed on it goes with it.
+		stopView()
 		color.Set(color.FgRed)
 		fmt.Printf("%q\n", err.Error())
 		color.Unset()
-		if app != nil {
-			app.Stop()
-		}
 		if !debug {
 			os.Exit(1)
 		}
@@ -259,13 +258,18 @@ func performSearch(b *Buffer, spec MatchSpec) []SearchResult {
 	b.mu.RLock()
 	defer b.mu.RUnlock()
 
+	// A sheet with one stray value far to the right is nearly all missing cells,
+	// so settle once whether those match.
+	matchesBlank := matcher.MatchCell("")
+
 	// Scan column by column (same column first, then next column).
 	for c := 0; c < b.colLen; c++ {
 		for r := 0; r < b.rowLen; r++ {
-			if c >= len(b.cont[r]) {
-				continue
+			matched := matchesBlank
+			if c < len(b.cont[r]) {
+				matched = matcher.MatchCell(b.cont[r][c])
 			}
-			if matcher.MatchCell(b.cont[r][c]) {
+			if matched {
 				results = append(results, SearchResult{Row: r, Col: c})
 			}
 		}

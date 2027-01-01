@@ -16,11 +16,12 @@ type cellStyle struct {
 	date    bool // names a day, month or year
 	clock   bool // names hours, minutes or seconds
 	elapsed bool // counts hours past 24, as [h]:mm does
+	millis  bool // shows fractions of a second, as ss.00 does
 	pad     int  // digits to pad to, for a format such as 00000
 }
 
 const (
-	secondsPerDay = 24 * 60 * 60
+	millisPerDay = 24 * 60 * 60 * 1000
 
 	// maxDateSerial is 9999-12-31, the last date Excel can show.
 	maxDateSerial = 2958465
@@ -32,6 +33,7 @@ const (
 
 var (
 	formatElapsed  = regexp.MustCompile(`(?i)\[(h+|m+|s+)\]`)
+	formatMillis   = regexp.MustCompile(`(?i)s\]?\.0`)
 	formatLiterals = regexp.MustCompile(`"[^"]*"|\\.|_.|\*.|\[[^\]]*\]`)
 	formatAmPm     = regexp.MustCompile(`(?i)am/pm|a/p`)
 	formatPadded   = regexp.MustCompile(`^0{2,}$`)
@@ -48,13 +50,15 @@ func parseCellStyle(id int, code string) cellStyle {
 			return cellStyle{date: true, clock: true}
 		case id == 46:
 			return cellStyle{clock: true, elapsed: true}
-		case id >= 18 && id <= 21, id >= 32 && id <= 35, id == 45, id == 47, id == 55, id == 56:
+		case id >= 18 && id <= 21, id >= 32 && id <= 35, id == 45, id == 55, id == 56:
 			return cellStyle{clock: true}
+		case id == 47:
+			return cellStyle{clock: true, millis: true}
 		}
 		return cellStyle{}
 	}
 
-	elapsed := formatElapsed.MatchString(code)
+	elapsed, millis := formatElapsed.MatchString(code), formatMillis.MatchString(code)
 	code = formatLiterals.ReplaceAllString(code, "")
 	code = formatAmPm.ReplaceAllString(code, "")
 	code, _, _ = strings.Cut(code, ";") // the first section covers positive values
@@ -63,15 +67,17 @@ func parseCellStyle(id int, code string) cellStyle {
 	if formatPadded.MatchString(code) {
 		return cellStyle{pad: len(code)}
 	}
-	if code == "general" {
-		return cellStyle{}
-	}
+	code = strings.ReplaceAll(code, "general", "")
 	clock := elapsed || strings.ContainsAny(code, "hs")
+	// East Asian formats write the weekday as aaaa and the era and its year as
+	// g and e. Beside digits an e is an exponent, and the others are stray text.
+	eastAsian := strings.ContainsAny(code, "aeg") && !strings.ContainsAny(code, "0#?")
 	return cellStyle{
 		// A lone m is a month; beside hours or seconds it is minutes.
-		date:    strings.ContainsAny(code, "dy") || strings.Contains(code, "m") && !clock,
+		date:    strings.ContainsAny(code, "dy") || strings.Contains(code, "m") && !clock || eastAsian,
 		clock:   clock,
 		elapsed: elapsed,
+		millis:  millis,
 	}
 }
 
@@ -104,12 +110,22 @@ func (s cellStyle) render(raw string, date1904 bool) string {
 
 // renderTime writes a serial date. A part the format hides is still shown when
 // it is there: a date column holding a time would otherwise look equal where
-// it is not.
+// it is not. Fractions of a second are the exception, because every timestamp
+// Excel takes from the clock has one.
 func (s cellStyle) renderTime(value float64, date1904 bool) string {
-	total := int64(math.Round(value * secondsPerDay))
-	days, seconds := total/secondsPerDay, total%secondsPerDay
-	clock := func(seconds int64) string {
-		return fmt.Sprintf("%02d:%02d:%02d", seconds/3600, seconds/60%60, seconds%60)
+	unit := int64(1000)
+	if s.millis {
+		unit = 1
+	}
+	total := int64(math.Round(value*millisPerDay/float64(unit))) * unit
+	days, sinceMidnight := total/millisPerDay, total%millisPerDay
+	clock := func(millis int64) string {
+		seconds := millis / 1000
+		text := fmt.Sprintf("%02d:%02d:%02d", seconds/3600, seconds/60%60, seconds%60)
+		if millis%1000 != 0 {
+			text += strings.TrimRight(fmt.Sprintf(".%03d", millis%1000), "0")
+		}
+		return text
 	}
 
 	if !s.date && (s.elapsed || days == 0) {
@@ -127,8 +143,8 @@ func (s cellStyle) renderTime(value float64, date1904 bool) string {
 	default:
 		date = time.Date(1899, 12, 30+int(days), 0, 0, 0, 0, time.UTC).Format("2006-01-02")
 	}
-	if s.clock || seconds != 0 {
-		return date + " " + clock(seconds)
+	if s.clock || sinceMidnight != 0 {
+		return date + " " + clock(sinceMidnight)
 	}
 	return date
 }

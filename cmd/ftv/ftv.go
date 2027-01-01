@@ -193,22 +193,16 @@ func loadProgressively(s *sheet, intake Intake, piped bool) {
 	statusMessage = s.status()
 	fatalError(drawUI())
 
-	go refreshWhileLoading(app, s, done, func(err error) {
-		// Only the starting sheet answers to --columns, and only its failure
-		// leaves nothing to show.
-		if err == nil {
-			err = validateLoadedColumns(buf)
-		}
-		fatalError(err)
-	})
+	// Only the starting sheet answers to --columns.
+	go refreshWhileLoading(app, s, done, func() { fatalError(validateLoadedColumns(buf)) })
 	runApp()
 }
 
 // refreshWhileLoading keeps a sheet's readout current until its load finishes.
 // It runs beside the event loop, so everything it reads of the viewer's state
 // is read inside a queued update, which changes the screen only while that
-// sheet is on it. finished, when set, sees the outcome first.
-func refreshWhileLoading(app *tview.Application, s *sheet, done <-chan error, finished func(error)) {
+// sheet is on it. loaded, when set, is called there once every row is in.
+func refreshWhileLoading(app *tview.Application, s *sheet, done <-chan error, loaded func()) {
 	ticker := time.NewTicker(progressRefreshInterval)
 	defer ticker.Stop()
 
@@ -216,14 +210,16 @@ func refreshWhileLoading(app *tview.Application, s *sheet, done <-chan error, fi
 	for {
 		select {
 		case err := <-done:
-			if finished != nil {
-				finished(err)
-			}
 			app.QueueUpdateDraw(func() {
 				s.progress.Finish()
 				if err != nil {
 					failSheet(s, err)
-				} else if sheets.active() == s {
+					return
+				}
+				if loaded != nil {
+					loaded()
+				}
+				if sheets.active() == s {
 					showLoaded(s)
 				}
 			})

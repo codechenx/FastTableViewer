@@ -29,6 +29,8 @@ const (
 	sheetReadBuffer = 64 * 1024
 )
 
+var errSheetEndsEarly = errors.New("the sheet's data ends early; the file is damaged")
+
 var (
 	zipMagic = []byte("PK\x03\x04")
 	oleMagic = []byte("\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1")
@@ -458,7 +460,7 @@ func (r *sheetReader) findRow() error {
 		if errors.Is(err, io.EOF) {
 			// Tags are not matched up here, so a file cut between two rows
 			// reads cleanly to its end. Only the closing tag proves it whole.
-			return errors.New("the sheet's data ends early; the file is damaged")
+			return errSheetEndsEarly
 		}
 		if err != nil {
 			return err
@@ -522,6 +524,7 @@ func (r *sheetReader) startRow(t xml.StartElement) error {
 func (r *sheetReader) readCells() ([]string, error) {
 	cells := make([]string, 0, r.width)
 	col := -1 // zero-based column of the current cell
+	inCell := false
 	var kind string
 	var style cellStyle
 	var value []byte
@@ -532,7 +535,7 @@ func (r *sheetReader) readCells() ([]string, error) {
 		token, err := r.dec.RawToken()
 		if err != nil {
 			if errors.Is(err, io.EOF) {
-				err = errors.New("the sheet's data ends early; the file is damaged")
+				err = errSheetEndsEarly
 			}
 			return nil, err
 		}
@@ -542,6 +545,7 @@ func (r *sheetReader) readCells() ([]string, error) {
 		case xml.StartElement:
 			switch t.Name.Local {
 			case "c":
+				inCell = true
 				kind, style, value = "", cellStyle{}, value[:0]
 				inline = textCollector{buf: inline.buf[:0]}
 				col++
@@ -576,6 +580,10 @@ func (r *sheetReader) readCells() ([]string, error) {
 			case "v":
 				inValue = false
 			case "c":
+				if !inCell {
+					return nil, fmt.Errorf("row %d closes a cell it never opened; the file is damaged", r.row)
+				}
+				inCell = false
 				text, err := r.cellText(kind, style, value, &inline)
 				if err != nil {
 					return nil, fmt.Errorf("cell %s: %w", cellName(col, r.row), err)
@@ -588,7 +596,7 @@ func (r *sheetReader) readCells() ([]string, error) {
 				}
 				cells[col] = text
 			case "row":
-				r.width = max(r.width, len(cells))
+				r.width = len(cells)
 				return cells, nil
 			}
 		}

@@ -20,7 +20,7 @@ type Buffer struct {
 	rowFreeze    int          // Number of frozen header rows (0 or 1)
 	colFreeze    int          // Number of frozen columns (0 or 1)
 	selectedCell [][]int      // Selected cell coordinates
-	pad          string       // Fills the cells a short row lacks
+	pad          string       // Fills the cells a short row lacks; "" leaves it short
 	mu           sync.RWMutex // Guards every field above
 }
 
@@ -110,14 +110,32 @@ func (b *Buffer) appendRowUnsafe(s []string, strict bool) error {
 	if len(s) > b.colLen {
 		b.resizeColUnsafe(len(s))
 	}
-	s = s[:len(s):len(s)]
-	for len(s) < b.colLen {
-		s = append(s, b.pad)
-	}
-	b.cont = append(b.cont, s)
+	b.cont = append(b.cont, b.padRow(s))
 	b.rowLen++
 
 	return nil
+}
+
+// padRow fills a short row out to the table's width. A missing cell already
+// reads as blank, so blank padding would only cost memory: one value in a
+// sheet's last column would make every other row 16,384 cells wide.
+func (b *Buffer) padRow(row []string) []string {
+	if b.pad == "" {
+		return row
+	}
+	row = row[:len(row):len(row)]
+	for len(row) < b.colLen {
+		row = append(row, b.pad)
+	}
+	return row
+}
+
+// cellAt returns one cell of a row, which is blank past the row's end.
+func cellAt(row []string, col int) string {
+	if col < len(row) {
+		return row[col]
+	}
+	return ""
 }
 
 // resizeColUnsafe adjusts the number of columns (must be called with lock held)
@@ -129,10 +147,7 @@ func (b *Buffer) resizeColUnsafe(n int) {
 	b.colLen = n
 
 	for ii := range b.cont {
-		b.cont[ii] = b.cont[ii][:len(b.cont[ii]):len(b.cont[ii])]
-		for len(b.cont[ii]) < n {
-			b.cont[ii] = append(b.cont[ii], b.pad)
-		}
+		b.cont[ii] = b.padRow(b.cont[ii])
 	}
 
 	// Keep the type slice as wide as the table, so a later, wider row can
@@ -183,26 +198,22 @@ func (b *Buffer) SortBy(colIndex int, desc bool) {
 		return
 	}
 
-	cellAt := func(row []string) string {
-		if colIndex < len(row) {
-			return row[colIndex]
-		}
-		return ""
-	}
-
 	colType := colTypeStr
 	if colIndex < len(b.colType) {
 		colType = b.colType[colIndex]
 	}
 	parse := columnTypes[colType].parse
+	if parse == nil && allClockTimes(rows, colIndex) {
+		parse = parseClock
+	}
 
 	// A type with no parser orders lexically on the raw cell.
 	if parse == nil {
 		sort.SliceStable(rows, func(i, j int) bool {
 			if desc {
-				return cellAt(rows[i]) > cellAt(rows[j])
+				return cellAt(rows[i], colIndex) > cellAt(rows[j], colIndex)
 			}
-			return cellAt(rows[i]) < cellAt(rows[j])
+			return cellAt(rows[i], colIndex) < cellAt(rows[j], colIndex)
 		})
 		return
 	}
@@ -214,7 +225,7 @@ func (b *Buffer) SortBy(colIndex int, desc bool) {
 	}
 	pairs := make([]keyedRow, len(rows))
 	for i, row := range rows {
-		key, _ := parse(cellAt(row))
+		key, _ := parse(cellAt(row, colIndex))
 		pairs[i] = keyedRow{row: row, key: key}
 	}
 
@@ -230,6 +241,23 @@ func (b *Buffer) SortBy(colIndex int, desc bool) {
 	}
 }
 
+// allClockTimes reports whether a column holds clock times and nothing else.
+// They are text, but text order puts 160:00:00 before 96:30:00.
+func allClockTimes(rows [][]string, col int) bool {
+	found := false
+	for _, row := range rows {
+		value := cellAt(row, col)
+		if isMissing(value) {
+			continue
+		}
+		if _, ok := parseClock(value); !ok {
+			return false
+		}
+		found = true
+	}
+	return found
+}
+
 // getCol returns the ith column data as a string slice
 func (b *Buffer) getCol(i int) []string {
 	b.mu.RLock()
@@ -237,9 +265,7 @@ func (b *Buffer) getCol(i int) []string {
 
 	result := make([]string, b.rowLen)
 	for rowI := 0; rowI < b.rowLen; rowI++ {
-		if i < len(b.cont[rowI]) {
-			result[rowI] = b.cont[rowI][i]
-		}
+		result[rowI] = cellAt(b.cont[rowI], i)
 	}
 	return result
 }
@@ -306,11 +332,11 @@ func (b *Buffer) autoDetectColumnType(colIndex int) ColumnType {
 	totalCount := 0
 
 	for _, rowIdx := range sampleRows {
-		if rowIdx >= b.rowLen || colIndex >= len(b.cont[rowIdx]) {
+		if rowIdx >= b.rowLen {
 			continue
 		}
 
-		value := strings.TrimSpace(b.cont[rowIdx][colIndex])
+		value := strings.TrimSpace(cellAt(b.cont[rowIdx], colIndex))
 		if isMissing(value) {
 			continue
 		}
@@ -398,10 +424,10 @@ func (b *Buffer) filterByColumn(colIndex int, options FilterOptions) *Buffer {
 	}
 
 	for i := b.rowFreeze; i < b.rowLen; i++ {
-		if colIndex < 0 || colIndex >= len(b.cont[i]) {
+		if colIndex < 0 || colIndex >= b.colLen {
 			continue
 		}
-		if matcher.MatchCell(b.cont[i][colIndex]) {
+		if matcher.MatchCell(cellAt(b.cont[i], colIndex)) {
 			filtered.cont = append(filtered.cont, b.cont[i])
 			filtered.rowLen++
 		}

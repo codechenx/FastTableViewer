@@ -11,9 +11,8 @@ import (
 	"time"
 )
 
-// Source is where rows come from. A file and a pipe are the two adapters that
-// satisfy it, which is what makes this a real seam rather than a hypothetical
-// one: tests supply a third, an in-memory reader.
+// Source is where rows come from. A text file, a pipe and a workbook's sheet are
+// the adapters that satisfy it, and tests supply another, an in-memory reader.
 type Source struct {
 	// Name is shown in the footer and supplies the .csv / .tsv separator hint.
 	// Empty for a stream.
@@ -130,7 +129,6 @@ func (s *intakeState) loadCells() error {
 
 	cfg := s.in.Config
 	skipLeft := cfg.SkipLines
-	started := false // whether any content has been seen, skipped or not
 	batch := make([][]string, 0, intakeBatchSize)
 	pending := int64(0) // bytes consumed as of the last row in batch
 
@@ -155,16 +153,13 @@ func (s *intakeState) loadCells() error {
 		}
 		pending = consumed
 
-		// Blank rows are gaps worth keeping, except above the header, where
-		// one would be taken for it.
-		started = started || len(row) > 0
-		if !started {
-			continue
-		}
+		// Blank rows count here, so that the numbers are the ones Excel shows.
 		if skipLeft > 0 {
 			skipLeft--
 			continue
 		}
+		// They are gaps worth keeping, except above the header, where one would
+		// be taken for it.
 		if len(row) == 0 && s.rowCount+len(batch) == 0 {
 			continue
 		}

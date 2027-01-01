@@ -335,7 +335,7 @@ func TestWorkbook_LoadsThroughIntake(t *testing.T) {
 			[][]string{{"a"}, {""}, {"1"}},
 		},
 		{
-			"skipping a title also skips the blank under it", IntakeConfig{SkipLines: 1},
+			"skipping a title also skips the blank under it", IntakeConfig{SkipLines: 2},
 			[][]string{blank, {"Report title"}, blank, {"a", "b"}, {"1", "2"}},
 			[][]string{{"a", "b"}, {"1", "2"}},
 		},
@@ -360,8 +360,14 @@ func TestWorkbook_LoadsThroughIntake(t *testing.T) {
 			if err := (Intake{Source: cellsSource(tt.in...), Config: tt.cfg}).Into(b); err != nil {
 				t.Fatal(err)
 			}
-			if !reflect.DeepEqual(b.cont, tt.want) {
-				t.Errorf("rows = %q\nwant   %q", b.cont, tt.want)
+			got := make([][]string, b.rowLen)
+			for column := 0; column < b.colLen; column++ {
+				for row, value := range b.getCol(column) {
+					got[row] = append(got[row], value)
+				}
+			}
+			if !reflect.DeepEqual(got, tt.want) {
+				t.Errorf("rows = %q\nwant   %q", got, tt.want)
 			}
 		})
 	}

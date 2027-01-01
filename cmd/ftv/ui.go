@@ -3,6 +3,7 @@ package main
 import (
 	"fmt"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/gdamore/tcell/v2"
@@ -25,6 +26,9 @@ const (
 	// spinnerTicksPerFrame slows the indeterminate spinner down from the
 	// refresh rate to something readable.
 	spinnerTicksPerFrame = 4
+
+	// noticeMaxLines keeps a long notice from crowding out the table.
+	noticeMaxLines = 3
 )
 
 // spinnerFrames animates the indeterminate case, where no total is knowable.
@@ -43,9 +47,32 @@ func drawFooter(left, centre, right string) {
 	if strip := buildFilterInfoStr(view.CursorColumn()); strip != "" {
 		mainPage.AddText(escapeMarkup(strip), true, tview.AlignCenter, filterStripColor)
 	}
+	if footerNotice != "" {
+		_, _, width, _ := mainPage.GetInnerRect()
+		lines := tview.WordWrap(escapeMarkup(footerNotice), width)
+		lines = lines[:min(len(lines), noticeMaxLines)]
+		for _, line := range slices.Backward(lines) { // the frame stacks them upwards
+			mainPage.AddText(line, false, tview.AlignLeft, footerLeftColor)
+		}
+		return
+	}
 	mainPage.AddText(escapeMarkup(left), false, tview.AlignLeft, footerLeftColor).
 		AddText(escapeMarkup(centre), false, tview.AlignCenter, footerCentreColor).
 		AddText(escapeMarkup(right), false, tview.AlignRight, footerRightColor)
+}
+
+// showNotice gives the whole footer to a message that must be read. It stays
+// until a key or a click, whatever else repaints the footer meanwhile.
+func showNotice(text string) {
+	footerNotice = text
+	updateFooterWithStatus(statusMessage)
+}
+
+// clearNotice gives the footer back.
+func clearNotice() {
+	if footerNotice != "" {
+		showNotice("")
+	}
 }
 
 // buildLoadingStatus renders load progress for the footer. A source whose size
@@ -230,6 +257,7 @@ func drawUI() error {
 
 	//bufferTable HotKey Event
 	bufferTable.SetInputCapture(func(event *tcell.EventKey) *tcell.EventKey {
+		clearNotice()
 		if handleSheetKey(event) {
 			return nil
 		}
@@ -775,6 +803,7 @@ func drawUI() error {
 		// Mark that user has interacted via mouse
 		if action == tview.MouseLeftClick {
 			userMovedCursor = true
+			clearNotice()
 		}
 
 		// Handle mouse wheel scrolling

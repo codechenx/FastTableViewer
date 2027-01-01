@@ -75,8 +75,9 @@ func TestOpenInput(t *testing.T) {
 
 // viewerUnderTest runs the real event loop on a simulated screen.
 type viewerUnderTest struct {
-	t      *testing.T
-	screen tcell.SimulationScreen
+	t       *testing.T
+	screen  tcell.SimulationScreen
+	stopped chan struct{} // closed when the event loop ends
 }
 
 func startViewer(t *testing.T, set *sheetSet) *viewerUnderTest {
@@ -99,27 +100,62 @@ func startViewer(t *testing.T, set *sheetSet) *viewerUnderTest {
 	if err := drawUI(); err != nil {
 		t.Fatal(err)
 	}
+	return runOnScreen(t)
+}
 
-	screen := tcell.NewSimulationScreen("UTF-8")
-	if err := screen.Init(); err != nil {
+// startViewerWhileLoading comes up with the starting sheet still loading, along
+// the path main takes. The sheet needs intakeDetectLines rows ready.
+func startViewerWhileLoading(t *testing.T, set *sheetSet) *viewerUnderTest {
+	t.Helper()
+	wasDebug := debug
+	debug = true // leaves running the event loop, and exiting, to the test
+	t.Cleanup(func() { debug = wasDebug })
+	initView()
+	args.setDefault()
+	args.FileName = "book.xlsx"
+	sheets = set
+
+	start := sheets.active()
+	intake, err := start.prepare()
+	if err != nil {
 		t.Fatal(err)
 	}
+	view = start.view
+	loadProgressively(start, intake, false)
+	return runOnScreen(t)
+}
+
+func runOnScreen(t *testing.T) *viewerUnderTest {
+	t.Helper()
+	screen := tcell.NewSimulationScreen("UTF-8")
+	app.SetScreen(screen) // initialises it, which also resets its size
 	screen.SetSize(120, 30)
-	app.SetScreen(screen)
-	stopped := make(chan error, 1)
+	v := &viewerUnderTest{t: t, screen: screen, stopped: make(chan struct{})}
 	running := app
-	go func() { stopped <- running.SetRoot(UI, true).SetFocus(UI).Run() }()
-	t.Cleanup(func() {
-		running.Stop()
-		if err := <-stopped; err != nil {
+	go func() {
+		defer close(v.stopped)
+		if err := running.SetRoot(UI, true).SetFocus(UI).Run(); err != nil {
 			t.Error(err)
 		}
+	}()
+	t.Cleanup(func() {
+		running.Stop()
+		<-v.stopped
 	})
-	return &viewerUnderTest{t: t, screen: screen}
+	return v
 }
 
 // on runs f on the event loop, where the view may be read.
-func (v *viewerUnderTest) on(f func()) { app.QueueUpdateDraw(f) }
+func (v *viewerUnderTest) on(f func()) {
+	v.t.Helper()
+	done := make(chan struct{})
+	go func() { app.QueueUpdateDraw(f); close(done) }()
+	select {
+	case <-done:
+	case <-v.stopped:
+		v.t.Fatal("the viewer has closed")
+	}
+}
 
 func (v *viewerUnderTest) press(keys ...any) {
 	v.t.Helper()
@@ -160,19 +196,24 @@ func (v *viewerUnderTest) waitLoaded(name string) {
 	})
 }
 
-// text returns what is painted, read on the event loop, which also draws it.
-func (v *viewerUnderTest) text() string {
-	var out strings.Builder
+// text returns what is painted, after painting it.
+func (v *viewerUnderTest) text() (text string) {
+	v.t.Helper()
 	v.on(func() {}) // repaint first
-	app.QueueUpdate(func() {
-		cells, width, _ := v.screen.GetContents()
-		for i, c := range cells {
-			if i > 0 && i%width == 0 {
-				out.WriteByte('\n')
-			}
-			out.WriteString(string(c.Runes))
+	v.on(func() { text = v.painted() })
+	return text
+}
+
+// painted is text for a function that is already on the event loop.
+func (v *viewerUnderTest) painted() string {
+	var out strings.Builder
+	cells, width, _ := v.screen.GetContents()
+	for i, c := range cells {
+		if i > 0 && i%width == 0 {
+			out.WriteByte('\n')
 		}
-	})
+		out.WriteString(string(c.Runes))
+	}
 	return out.String()
 }
 
@@ -343,7 +384,7 @@ func TestSheets_FailedLoadReturnsAndCanBeRetried(t *testing.T) {
 	}}
 	v := startViewer(t, &sheetSet{list: []*sheet{fixedSheet("Good", []string{"a"}, []string{"1"}, []string{"2"}), broken}})
 	v.press('j', tcell.KeyTab)
-	v.waitFor("the error", func() bool { return strings.Contains(statusMessage, "damaged") })
+	v.waitFor("the error", func() bool { return strings.Contains(v.painted(), "damaged") })
 	v.on(func() {
 		if row, _ := bufferTable.GetSelection(); sheets.current != 0 || view != sheets.list[0].view || row != 1 {
 			t.Errorf("not back where we were: sheet %d row %d", sheets.current, row)
@@ -360,7 +401,7 @@ func TestSheets_UnreadableSheetReportsAndStays(t *testing.T) {
 	missing := &sheet{name: "Gone", open: func() (Source, error) { return Source{}, errors.New("sheet Gone: missing") }}
 	v := startViewer(t, &sheetSet{list: []*sheet{fixedSheet("Good", []string{"a"}, []string{"1"}), missing}})
 	v.press(tcell.KeyTab)
-	v.waitFor("the error", func() bool { return sheets.current == 0 && strings.Contains(statusMessage, "missing") })
+	v.waitFor("the error", func() bool { return sheets.current == 0 && strings.Contains(v.painted(), "missing") })
 }
 
 func TestSheetStrip_AlwaysShowsTheCurrentSheet(t *testing.T) {
@@ -402,29 +443,4 @@ func TestTableShowsLineBreaksAsSpaces(t *testing.T) {
 			t.Errorf("the row viewer lost the line break: %q", text)
 		}
 	})
-}
-
-// tview follows the end of a table that was first painted with rows to spare,
-// which left a sheet showing its last rows with the cursor on its first.
-func TestLoadingKeepsTheTopInViewUntilTheCursorMoves(t *testing.T) {
-	release := make(chan []string)
-	v := startViewer(t, &sheetSet{list: []*sheet{
-		fixedSheet("First", []string{"a"}, []string{"1"}),
-		slowSheet("Slow", release, io.EOF),
-	}})
-	v.press(tcell.KeyTab)
-	release <- []string{"header"} // frozen, so always on screen
-	for i := 1; i < intakeDetectLines; i++ {
-		release <- []string{"early"}
-	}
-	v.waitFor("the first rows", func() bool { return visibleRows() == intakeDetectLines })
-	v.waitFor("the footer to count them", func() bool { return strings.Contains(fileNameStr, "9×1") })
-	for i := 0; i < 500; i++ {
-		release <- []string{"later"}
-	}
-	close(release)
-	v.waitLoaded("Slow")
-	if text := v.text(); !strings.Contains(text, "early") {
-		t.Errorf("the table scrolled away from the top:\n%s", text)
-	}
 }

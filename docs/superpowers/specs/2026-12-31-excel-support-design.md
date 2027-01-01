@@ -1,6 +1,6 @@
 # Excel workbook support
 
-Status: approved and implemented 2026-12-31
+Status: approved and implemented 2026-12-31, revised after review 2027-01-01
 
 Items marked **(call)** are proposals made while writing this up. Everything
 else was requested or agreed.
@@ -100,7 +100,9 @@ All three are unused today, and do nothing when there is only one sheet.
 - Leaving a sheet mid-load lets it finish in the background. Its progress never
   appears on another sheet.
 - A sheet that fails to load reports the error in the footer and leaves you
-  where you were. Selecting it again retries. **(call)**
+  where you were. Selecting it again retries. The error has the whole footer
+  until a key or a click. If no other sheet is loaded, ftv prints the error and
+  exits. **(call)**
 - An empty sheet says so. Only switching, help and quit work there. **(call)**
 - Hidden sheets are skipped by `Tab` and the strip. `o` lists them marked
   `(hidden)`, and they can be opened from there. **(call)**
@@ -113,7 +115,8 @@ All three are unused today, and do nothing when there is only one sheet.
   unknown sheet is an error that lists the names. With a non-workbook, it is an
   error.
 - `--lines`, `--skip-lines`, `--skip-prefix` and `--freeze` apply to every
-  sheet. For `--skip-prefix`, the first cell is tested. **(call)**
+  sheet. For `--skip-prefix`, the first cell is tested. `--skip-lines` counts
+  from Excel's row 1, blank rows included. **(call)**
 - `--columns` and `--hide-columns` apply to the starting sheet only, because
   other sheets may not have those columns. **(call)**
 - `--async=false` affects the starting sheet only. **(call)**
@@ -127,6 +130,7 @@ All three are unused today, and do nothing when there is only one sheet.
 | date | `2024-10-17` |
 | date and time | `2024-10-17 15:30:00` |
 | time or duration | `15:30:00`, `36:00:00` |
+| time formatted with fractions of a second | `00:01:23.46`, to the millisecond |
 | `$1,204.50`, `(33.25)`, `12.5%` | `1204.5`, `-33.25`, `0.125` **(call)** |
 | number formatted `00000` | `00501`, zeros kept |
 | TRUE / FALSE | `TRUE` / `FALSE` |
@@ -181,8 +185,9 @@ The file stays open until exit, since sheets are read on demand.
 
 ## Known limits
 
-- One stray value in a far-right column widens every row of that sheet, which
-  costs memory. Excel files sometimes have these.
+- One stray value in a far-right column leaves thousands of empty columns to
+  scroll through. Rows are stored only as wide as the file has them, so it costs
+  little memory.
 - Shared strings must be read before the first row can show, so a text-heavy
   workbook takes longer to appear than a CSV of the same size.
 

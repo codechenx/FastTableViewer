@@ -36,7 +36,6 @@ type sheet struct {
 type sheetSet struct {
 	list    []*sheet
 	current int
-	start   int // loaded before the UI came up, so it always has a view
 }
 
 // openInput opens a file as a set of sheets, starting on the one asked for.
@@ -68,11 +67,10 @@ func openInput(fn, want string) (*sheetSet, error) {
 			open:   func() (Source, error) { return book.source(i) },
 		})
 	}
-	if set.start, err = findSheet(set.list, want); err != nil {
+	if set.current, err = findSheet(set.list, want); err != nil {
 		_ = book.Close()
 		return nil, err
 	}
-	set.current = set.start
 	return set, nil
 }
 
@@ -150,7 +148,7 @@ func switchSheet(index int) {
 	if next.view == nil {
 		intake, err := next.prepare()
 		if err != nil {
-			drawFooter(fileNameStr, err.Error(), cursorPosStr)
+			showNotice(err.Error())
 			return
 		}
 		next.from = sheets.current
@@ -183,7 +181,8 @@ func showSheet(index int) {
 }
 
 // failSheet drops a sheet whose load failed, so that choosing it again starts
-// over, and goes back to where the user came from if they are still on it.
+// over, and goes back to where the user came from if they are still on it. With
+// no other sheet loaded there is nothing to show, which ends the program.
 func failSheet(s *sheet, err error) {
 	s.view = nil
 	if sheets.active() != s {
@@ -197,10 +196,14 @@ func failSheet(s *sheet, err error) {
 
 	back := s.from
 	if sheets.list[back].view == nil {
-		back = sheets.start
+		back = slices.IndexFunc(sheets.list, func(other *sheet) bool { return other.view != nil })
+	}
+	if back < 0 {
+		fatalError(err)
+		return
 	}
 	showSheet(back)
-	drawFooter(fileNameStr, err.Error(), cursorPosStr)
+	showNotice(err.Error())
 }
 
 // handleSheetKey acts on the keys that move between sheets. It reports whether
@@ -270,6 +273,10 @@ func showSheetPicker() {
 // it is painted, so it always fits the terminal.
 func newSheetStrip() *tview.Box {
 	strip := tview.NewBox()
+	// A box takes the focus when clicked, and this one answers to no keys.
+	strip.SetMouseCapture(func(action tview.MouseAction, _ *tcell.EventMouse) (tview.MouseAction, *tcell.EventMouse) {
+		return action, nil
+	})
 	strip.SetDrawFunc(func(screen tcell.Screen, x, y, width, height int) (int, int, int, int) {
 		names, count := sheetStrip(sheets, width)
 		tview.Print(screen, names, x, y, width, tview.AlignCenter, footerCentreColor)
