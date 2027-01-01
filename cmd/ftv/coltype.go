@@ -54,8 +54,9 @@ func isMissing(s string) bool {
 type columnTypeSpec struct {
 	name string
 	// parse reports whether s belongs to this type, and returns the key used
-	// to order it. A nil parse means the type orders lexically on the raw
-	// string and accepts every value.
+	// to order it. A nil parse means the type accepts every value and orders
+	// lexically on the raw string, save for a column of nothing but clock
+	// times, which SortBy orders by time.
 	parse func(s string) (float64, bool)
 }
 
@@ -188,9 +189,18 @@ func allDigits(s string) bool {
 
 // parseDate reports whether s is a date and returns its unix timestamp.
 func parseDate(s string) (int64, bool) {
+	t, ok := parseDateTime(s)
+	if !ok {
+		return 0, false
+	}
+	return t.Unix(), true
+}
+
+// parseDateTime reads s in the first of dateFormats that fits it.
+func parseDateTime(s string) (time.Time, bool) {
 	s = strings.TrimSpace(s)
 	if isMissing(s) {
-		return 0, false
+		return time.Time{}, false
 	}
 
 	// Cheap rejection before trying twelve layouts: every layout carries either
@@ -198,21 +208,52 @@ func parseDate(s string) (int64, bool) {
 	// keeps "02 Jan 2006" eligible, which the table lists but the old guard
 	// rejected, while still rejecting bare digit runs like "20241017".
 	if !strings.ContainsAny(s, "-/.:T") && !hasLetter(s) {
-		return 0, false
+		return time.Time{}, false
 	}
 
 	for _, format := range dateFormats {
 		if t, err := time.Parse(format, s); err == nil {
-			return t.Unix(), true
+			return t, true
 		}
 	}
-	return 0, false
+	return time.Time{}, false
 }
 
-// parseDateKey adapts parseDate to the ordering key signature.
+// parseDateKey is the key dates are ordered by: unix seconds, with the fraction
+// that time.Parse accepts whether or not the layout mentions one.
 func parseDateKey(s string) (float64, bool) {
-	ts, ok := parseDate(s)
-	return float64(ts), ok
+	t, ok := parseDateTime(s)
+	if !ok {
+		return 0, false
+	}
+	return float64(t.Unix()) + float64(t.Nanosecond())/1e9, true
+}
+
+// parseClock reports whether s is a time of day or a duration, such as 09:30:00
+// or 160:05:12.5, and returns it in seconds.
+func parseClock(s string) (float64, bool) {
+	parts := strings.Split(strings.TrimSpace(s), ":")
+	if len(parts) != 3 {
+		return 0, false
+	}
+	hours, minutes := parts[0], parts[1]
+	seconds, fraction, hasFraction := strings.Cut(parts[2], ".")
+	if !allDigits(hours) || !allDigits(minutes) || !allDigits(seconds) || hasFraction && !allDigits(fraction) {
+		return 0, false
+	}
+	if len(minutes) != 2 || minutes >= "60" || len(seconds) != 2 || seconds >= "60" {
+		return 0, false
+	}
+
+	total := 0.0
+	for _, part := range parts {
+		n, err := strconv.ParseFloat(part, 64)
+		if err != nil {
+			return 0, false
+		}
+		total = total*60 + n
+	}
+	return total, true
 }
 
 // isNumericValue reports whether s is a number.

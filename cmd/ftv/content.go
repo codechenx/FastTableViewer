@@ -1,6 +1,8 @@
 package main
 
 import (
+	"strings"
+
 	"github.com/gdamore/tcell/v2"
 	"github.com/rivo/tview"
 )
@@ -69,6 +71,9 @@ func (bufferContent) GetCell(row, column int) *tview.TableCell {
 	rowFreeze, colFreeze := b.rowFreeze, b.colFreeze
 	b.mu.RUnlock()
 	field := cellField{Column: column, Name: view.ColumnName(column), Value: cellText}
+
+	// A row is one line tall, and only a workbook cell can hold a line break.
+	cellText = strings.ReplaceAll(cellText, "\n", " ")
 
 	layout := view.Layout(column)
 

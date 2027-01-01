@@ -15,15 +15,15 @@ var (
 	mainPage    *tview.Frame
 	bufferTable *tview.Table
 
-	view  *ViewState // the data on screen, and every rule for changing it
-	args  Args
-	debug bool
-
-	loadProgress LoadProgress
+	sheets *sheetSet  // every table the input offers; view belongs to its active one
+	view   *ViewState // the data on screen, and every rule for changing it
+	args   Args
+	debug  bool
 
 	statusMessage string // footer centre
 	fileNameStr   string // footer left
 	cursorPosStr  string // footer right
+	footerNotice  string // takes the whole footer until a key or a click
 
 	userMovedCursor bool      // whether to keep the cursor pinned while loading
 	lastGPress      time.Time // for recognising "gg"
@@ -44,11 +44,13 @@ func initView() {
 	app = tview.NewApplication()
 	app.EnableMouse(true) // Enable mouse support
 	view = NewViewState(createNewBuffer())
+	sheets = &sheetSet{list: []*sheet{{view: view, progress: &LoadProgress{}}}}
 	userMovedCursor = false
 	lastGPress = time.Time{}
 	statusMessage = ""
 	fileNameStr = ""
 	cursorPosStr = ""
+	footerNotice = ""
 }
 
 // stop UI

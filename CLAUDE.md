@@ -8,7 +8,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ```sh
 pixi run go build -o ftv .          # build
-pixi run go test ./...              # all tests (~0.3s, 120 test funcs)
+pixi run go test ./...              # all tests (~2s, 186 test funcs)
 pixi run go test -race ./...        # what `make test` runs
 pixi run go test -run TestIntake_PreservesRowOrder -v ./...   # single test
 pixi run go build -o ftv ./cmd/ftv   # the command is not at the module root
@@ -26,7 +26,7 @@ Test fixtures live in `data/test/` at the repository root (reached from tests as
 
 ## Architecture
 
-One `package main` in `cmd/ftv/`, ~3.9k lines across 13 non-test files, no subpackages. The command lives in a subdirectory for one reason: `go install` names a binary after its directory, so this is what makes `go install …/cmd/ftv@latest` produce `ftv` rather than `FastTableViewer`. Work flows through five modules, each with a small interface and the complexity behind it.
+One `package main` in `cmd/ftv/`, ~6.3k lines across 19 non-test files, no subpackages. The command lives in a subdirectory for one reason: `go install` names a binary after its directory, so this is what makes `go install …/cmd/ftv@latest` produce `ftv` rather than `FastTableViewer`. Work flows through five modules, each with a small interface and the complexity behind it.
 
 ```
 ftv.go ──► Intake ──► Buffer ◄── ViewState ◄── ui.go
@@ -40,7 +40,8 @@ ftv.go ──► Intake ──► Buffer ◄── ViewState ◄── ui.go
 
 **One load path.** `Intake{Source, Config, OnProgress}.Into(buffer)` is the only way data enters. Progressive rendering is the `OnProgress` callback, not a second implementation: `ftv.go`'s `loadProgressively` runs `Into` in a goroutine and refreshes on a 20 ms ticker, while `loadAndShow` passes a console printer and blocks. Do not add a parallel loader — the four that used to exist drifted from each other.
 
-- **`Source`** is the seam, with adapters `openFileSource` (handles `.gz`, owns and closes the handle) and `pipeSource`; tests add a third via `loadReaderInto`. `Source.Name` supplies the extension hint and is empty for streams.
+- **`Source`** is the seam, with adapters `openFileSource` (handles `.gz`, owns and closes the handle), `pipeSource` and `workbook.source`; tests add another via `loadReaderInto`. `Source.Name` supplies the extension hint and is empty for streams.
+- **A `Source` supplies either text or cells.** With `Cells` set, `Into` takes `loadCells` instead of `loadText`: no lines, no separator. Type detection and the final report are shared. `loadCells` also sets `Buffer.pad` to blank, ignores `Strict`, and drops blank rows above the header while keeping later gaps. `SkipLines` counts blank rows too, so that its numbers are the ones Excel shows.
 - **`IntakeConfig`** is an immutable snapshot built by `Args.intakeConfig()`. Intake never writes to it, so loading twice behaves identically.
 - **Parsing preserves input order.** Lines are batched (`intakeBatchSize`), parsed in parallel across up to 8 workers, then appended in input order. The previous pipeline fed a worker pool and appended in *completion* order, scrambling most rows of every file — `TestIntake_PreservesRowOrder*` guards against regressing this.
 - **Separator resolution:** explicit `Config.Sep` → `.csv`/`.tsv` suffix → `sepDetect` over the first 10 surviving lines → error. `sepDetecor.sepDetect` in `sepDector.go` (the typo is in both the filename and the type) is deep: `[]string → rune` over ~200 lines of scored heuristics.
@@ -49,11 +50,31 @@ ftv.go ──► Intake ──► Buffer ◄── ViewState ◄── ui.go
 - **A batch costs a handful of allocations, not one per row.** Lines accumulate as bytes and become a single string per batch, from which each line and then each field is a substring; each worker carves its rows' `[]string` from one block. Rows come back with `cap == len` deliberately, so widening one (`resizeColUnsafe` padding a short row) reallocates instead of writing over the next row's storage. Changing this is how you reintroduce 1.2M allocations per load.
 - **Progress is reported on a clock as well as per N rows**, and a partial batch is flushed when a report is due. A row-count trigger alone goes silent on a slow stream — a pipe delivering fewer rows than the interval never reports, and never renders, until its producer closes.
 
+### Workbook — Excel files (`xlsx.go`, `xlsx_format.go`)
+
+`openWorkbook` lists the worksheets and `source(i)` turns one into a `Source`. Built on `archive/zip` and `encoding/xml` rather than a library, on measurement: `excelize` took 15 s to read 300k rows × 10 columns as formatted text (this takes about 2 s), and its fast raw mode cannot tell a date from a number; `xlsxreader` ignores the 1904 date system and so shows such dates four years out.
+
+- **Never show a wrong value quietly.** `RawToken` does not match tags up, so a sheet cut off between rows reads cleanly to EOF; only seeing `</sheetData>` proves it whole, and a `</c>` is only believed after a `<c>`. A text index that is out of range is an error, not the bare index.
+- **The number format decides what a number is.** `parseCellStyle` classifies a format once, and `cellStyle.render` emits dates in a layout `dateFormats` knows and everything else as its underlying value, so that `$1,204.50` and `12.5%` sort and summarise as numbers.
+- Shared text and styles load on the first `Cells` call, which runs in the loading goroutine, so opening a sheet never stalls the event loop.
+- **`isWorkbook` checks contents for `.xls`**, because tab-separated text is often given that name and must keep opening.
+
+### Sheets — which table is on screen (`sheets.go`)
+
+Every input is a `sheetSet`; a text file or a pipe is a set of one, so there is a single startup path. Each `sheet` owns its `ViewState`, `LoadProgress` and cursor, and `switchSheet` repoints the global `view`. A sheet loads on first visit and is then kept.
+
+- Like `ViewState`, `sheets` belongs to the event loop. `refreshWhileLoading` runs beside it, so it reads viewer state only inside queued updates, and repaints only while its own sheet is on screen.
+- A failed load clears the sheet's `view`, so choosing it again retries, and goes back to the sheet the user came from or any other that is loaded. With none, it is fatal. `failSheet` decides this on the event loop, for the starting sheet too.
+- Show a sheet's error with `showNotice`, not `drawFooter`: a load still running repaints the footer every 20 ms, and at 80 columns the three footer texts overlap. A notice has the whole footer until a key or a click.
+- An empty sheet has no column under the cursor, so `drawUI`'s input capture passes only the sheet keys, `?` and `q` when there are no rows.
+
 ### Buffer — the table (`buffer.go`)
 
 `Buffer` holds `cont [][]string` plus per-column types and freeze counts. **Every method takes the lock it needs**, so the loading goroutine and the tview event loop can both hold one; callers never need to know which operations are concurrency-safe. Keep it that way when adding methods, and never call one locked method from inside another (`sync.RWMutex` is not reentrant — read fields directly instead, as `SortBy` and `filterByColumn` do).
 
-`SortBy(col, desc)` is the only sort entry point. It looks up the column's type and orders accordingly, parsing each cell once, so nothing outside switches on type.
+`SortBy(col, desc)` is the only sort entry point. It looks up the column's type and orders accordingly, parsing each cell once, so nothing outside switches on type. A text column holding nothing but clock times is ordered by time, because text order puts `160:00:00` before `96:30:00`.
+
+**A row may be shorter than the table.** Text rows are padded with `NaN`, but a workbook's are stored as short as the file has them: padding them let one value in a sheet's last column take over a gigabyte. Read a cell through `cellAt`, which gives a missing one as blank.
 
 `appendRows` takes the lock once for a whole batch and `reserveRows` sizes the row index up front from the source's size; `contAppendSli` remains for single rows. Taking the write lock per row, and letting the index grow by appending, together accounted for most of a large load's cost.
 
@@ -103,7 +124,9 @@ Column width and alignment come from `ViewState.MeasureColumns`, which samples t
 
 While loading, `refreshWhileLoading` repaints only the footer, on a 20 ms ticker, showing a determinate bar when the source size is known and a spinner with a row tally when it is not (a stream or a `.gz`, where no honest percentage exists). `buildLoadingStatus` renders it and `drawFooter` is the one footer renderer — the loading path used to rebuild the footer itself, in a different palette and without the filter strip.
 
-`init.go` holds what is left at package level: the tview handles, `view`, `args`, `debug`, `loadProgress`, the three footer strings, and the input state for recognising `gg` (a timestamp, checked on the event loop — the flag it replaced was cleared by a timer goroutine).
+`keepTopInView` resets the scroll offset on each tick until the user moves. tview follows the end of a table that was first painted with rows to spare, which otherwise leaves the cursor on row one and the last rows on screen.
+
+`init.go` holds what is left at package level: the tview handles, `sheets`, `view`, `args`, `debug`, the three footer strings, and the input state for recognising `gg` (a timestamp, checked on the event loop — the flag it replaced was cleared by a timer goroutine).
 
 ## Testing conventions
 
@@ -112,7 +135,9 @@ Table-driven subtests throughout, plus `regression_test.go`, which holds one tes
 - Fixtures are reached as `../../data/test/…`, because tests run with the working directory set to `cmd/ftv/` while `data/test/` stays at the repository root.
 - `createNewBufferWithData` returns an independent buffer. It used to assign the package-level one, so fixtures clobbered each other.
 - `ftv_test.go` invokes `main()` for real. It passes because stdin is a character device under `go test` (terminal or `/dev/null`), so it hits the no-args help branch. Piping into `go test` sends it down the pipe loader instead. The `debug` global that guards `app.Run()` and `fatalError`'s `os.Exit(1)` is declared but never set true, so `fatalError` will terminate the test binary.
-- The TUI itself has no test coverage. To check it by hand, drive the built binary through a pty (`python3 -c` with the `pty` module), set a window size, then send keys — `go test` cannot reach `drawUI`.
+- `sheets_test.go`'s `startViewer` runs the real event loop on a simulated screen: `press` sends keys, `waitFor` polls, `text` returns what is painted. Use it for anything that depends on loading or switching.
+- `xlsx_test.go`'s `writeWorkbook` zips hand-written parts, for damaged or unusual files. `data/test/workbook.xlsx` and `values.xlsx` were generated with `excelize`, so they are not our own idea of the format.
+- Beyond that the TUI has little test coverage. To check it by hand, drive the built binary through a pty (`python3 -c` with the `pty` module), set a window size, then send keys.
 
 ## Known remaining rough edges
 

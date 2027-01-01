@@ -3,6 +3,7 @@ package main
 import (
 	"fmt"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/gdamore/tcell/v2"
@@ -25,6 +26,9 @@ const (
 	// spinnerTicksPerFrame slows the indeterminate spinner down from the
 	// refresh rate to something readable.
 	spinnerTicksPerFrame = 4
+
+	// noticeMaxLines keeps a long notice from crowding out the table.
+	noticeMaxLines = 3
 )
 
 // spinnerFrames animates the indeterminate case, where no total is knowable.
@@ -43,9 +47,32 @@ func drawFooter(left, centre, right string) {
 	if strip := buildFilterInfoStr(view.CursorColumn()); strip != "" {
 		mainPage.AddText(escapeMarkup(strip), true, tview.AlignCenter, filterStripColor)
 	}
+	if footerNotice != "" {
+		_, _, width, _ := mainPage.GetInnerRect()
+		lines := tview.WordWrap(escapeMarkup(footerNotice), width)
+		lines = lines[:min(len(lines), noticeMaxLines)]
+		for _, line := range slices.Backward(lines) { // the frame stacks them upwards
+			mainPage.AddText(line, false, tview.AlignLeft, footerLeftColor)
+		}
+		return
+	}
 	mainPage.AddText(escapeMarkup(left), false, tview.AlignLeft, footerLeftColor).
 		AddText(escapeMarkup(centre), false, tview.AlignCenter, footerCentreColor).
 		AddText(escapeMarkup(right), false, tview.AlignRight, footerRightColor)
+}
+
+// showNotice gives the whole footer to a message that must be read. It stays
+// until a key or a click, whatever else repaints the footer meanwhile.
+func showNotice(text string) {
+	footerNotice = text
+	updateFooterWithStatus(statusMessage)
+}
+
+// clearNotice gives the footer back.
+func clearNotice() {
+	if footerNotice != "" {
+		showNotice("")
+	}
 }
 
 // buildLoadingStatus renders load progress for the footer. A source whose size
@@ -81,7 +108,7 @@ func buildFileInfoStr() string {
 	rowFreeze, _ := view.Freeze()
 
 	return fmt.Sprintf("%s  %s×%d  ·  %d hidden  ·  c columns  ·  ? help",
-		filepath.Base(args.FileName), formatCount(rows-rowFreeze), len(view.VisibleColumns()), cols-len(view.VisibleColumns()))
+		filepath.Base(args.FileName), formatCount(max(rows-rowFreeze, 0)), len(view.VisibleColumns()), cols-len(view.VisibleColumns()))
 }
 
 // visibleRows and visibleCols are the bounds navigation clamps against.
@@ -93,6 +120,9 @@ func visibleCols() int { return len(view.VisibleColumns()) }
 // totals to measure them against, and no name for the column they referred to.
 func buildCursorPosStr(row, column int) string {
 	rows, _ := view.Dims()
+	if rows == 0 {
+		return "" // an empty sheet, or one whose rows are still to come
+	}
 	cols := visibleCols()
 	source := view.SourceColumn(column)
 	if source < 0 {
@@ -188,10 +218,19 @@ func drawUI() error {
 	cursorPosStr = buildCursorPosStr(0, 0) //footer right
 	if statusMessage == "" {
 		statusMessage = "All Done"
+		if visibleRows() == 0 {
+			statusMessage = emptySheetStatus
+		}
 	}
 	fileNameStr = buildFileInfoStr() //footer left
 
-	mainPage = tview.NewFrame(bufferTable).
+	var body tview.Primitive = bufferTable
+	if len(sheets.list) > 1 {
+		body = tview.NewFlex().SetDirection(tview.FlexRow).
+			AddItem(bufferTable, 0, 1, true).
+			AddItem(newSheetStrip(), 1, 0, false)
+	}
+	mainPage = tview.NewFrame(body).
 		SetBorders(0, 0, 0, 0, 0, 0)
 	drawFooter(fileNameStr, statusMessage, cursorPosStr)
 
@@ -218,6 +257,14 @@ func drawUI() error {
 
 	//bufferTable HotKey Event
 	bufferTable.SetInputCapture(func(event *tcell.EventKey) *tcell.EventKey {
+		clearNotice()
+		if handleSheetKey(event) {
+			return nil
+		}
+		// Every other key but these acts on a cell, and there is none.
+		if visibleRows() == 0 && (event.Key() != tcell.KeyRune || event.Rune() != 'q' && event.Rune() != '?') {
+			return nil
+		}
 		if event.Key() == tcell.KeyEnter {
 			row, column := bufferTable.GetSelection()
 			showRowViewer(row, column)
@@ -756,6 +803,7 @@ func drawUI() error {
 		// Mark that user has interacted via mouse
 		if action == tview.MouseLeftClick {
 			userMovedCursor = true
+			clearNotice()
 		}
 
 		// Handle mouse wheel scrolling
