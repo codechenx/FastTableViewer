@@ -1,7 +1,7 @@
 package main
 
 import (
-	"errors"
+	"fmt"
 	"sort"
 	"strings"
 	"sync"
@@ -105,7 +105,7 @@ func (b *Buffer) appendRowUnsafe(s []string, strict bool) error {
 
 	// Strict mode: enforce column count
 	if strict && len(s) != b.colLen {
-		return errors.New("Row " + I2S(b.rowLen+b.rowFreeze) + " lacks some columns")
+		return fmt.Errorf("row %d has a different number of columns: %d, not %d", b.rowLen+1, len(s), b.colLen)
 	}
 
 	if len(s) > b.colLen {
@@ -219,15 +219,21 @@ func (b *Buffer) SortBy(colIndex int, desc bool) {
 		return
 	}
 
-	// Parse each cell once rather than on every comparison.
+	// Parse each cell once rather than on every comparison. One that is missing
+	// or cannot be read has no place among the others, so it goes after them,
+	// whichever way they are ordered.
 	type keyedRow struct {
 		row []string
 		key float64
 	}
-	pairs := make([]keyedRow, len(rows))
-	for i, row := range rows {
-		key, _ := parse(cellAt(row, colIndex))
-		pairs[i] = keyedRow{row: row, key: key}
+	pairs := make([]keyedRow, 0, len(rows))
+	var last [][]string
+	for _, row := range rows {
+		if key, ok := parse(cellAt(row, colIndex)); ok {
+			pairs = append(pairs, keyedRow{row: row, key: key})
+		} else {
+			last = append(last, row)
+		}
 	}
 
 	sort.SliceStable(pairs, func(i, j int) bool {
@@ -240,6 +246,7 @@ func (b *Buffer) SortBy(colIndex int, desc bool) {
 	for i := range pairs {
 		rows[i] = pairs[i].row
 	}
+	copy(rows[len(pairs):], last)
 }
 
 // allClockTimes reports whether a column holds clock times and nothing else.
@@ -288,10 +295,14 @@ func (b *Buffer) withRows(f func(rows [][]string)) {
 }
 
 // setColType sets the ith column's data type, unless the user has picked one.
+// How a date the user picked is read can still be settled by later rows.
 func (b *Buffer) setColType(i int, t ColumnType) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if i < 0 || i >= len(b.colType) || b.chosenType[i] {
+	if i < 0 || i >= len(b.colType) {
+		return
+	}
+	if b.chosenType[i] && type2name(t) != type2name(b.colType[i]) {
 		return
 	}
 	b.colType[i] = t
@@ -303,6 +314,9 @@ func (b *Buffer) chooseColType(i int, t ColumnType) {
 	defer b.mu.Unlock()
 	if i < 0 || i >= len(b.colType) {
 		return
+	}
+	if t == colTypeDate {
+		t = b.dateType(i)
 	}
 	b.colType[i] = t
 	if b.chosenType == nil {
@@ -390,11 +404,32 @@ func (b *Buffer) autoDetectColumnType(colIndex int) ColumnType {
 	threshold := float64(totalCount) * detectThreshold
 	for _, candidate := range detectionOrder {
 		if float64(counts[candidate]) >= threshold {
+			if candidate == colTypeDate {
+				return b.dateType(colIndex)
+			}
 			return candidate
 		}
 	}
 
 	return colTypeStr
+}
+
+// dateType tells whether a column of dates puts the day or the month first. A
+// date such as 03/04/2024 fits both, so the first one in the column that fits
+// only one of them settles it for all. The caller holds the lock.
+func (b *Buffer) dateType(col int) ColumnType {
+	for _, row := range b.cont[min(b.rowFreeze, len(b.cont)):] {
+		value := strings.TrimSpace(cellAt(row, col))
+		slashed := len(value) == len("02/01/2006") && value[2] == '/' && value[5] == '/'
+		if slashed && value[:2] <= "12" && value[3:5] <= "12" || !isDateValue(value) {
+			continue // fits both, or is a placeholder such as 99/99/9999
+		}
+		if slashed && value[:2] > "12" {
+			return colTypeDayFirst
+		}
+		break // the month first, or written some other way, which leaves no doubt
+	}
+	return colTypeDate
 }
 
 // detectAllColumnTypes automatically detects types for all columns.

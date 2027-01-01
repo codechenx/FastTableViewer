@@ -3,9 +3,9 @@ package main
 import (
 	"fmt"
 	"os"
+	"sort"
 	"strconv"
 	"strings"
-	"unicode/utf8"
 
 	"github.com/fatih/color"
 )
@@ -63,7 +63,7 @@ func escapeMarkup(text string) string {
 func getHelpContent() string {
 	helpContent := `[::b][yellow]━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━[white]
 
-[::b][cyan]🚀 TV - Modern Terminal Table Viewer[-][white]
+[::b][cyan]🚀 ftv - Modern Terminal Table Viewer[-][white]
 
 [::b][yellow]━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━[white]
 
@@ -139,6 +139,7 @@ func getHelpContent() string {
 
 [::b][cyan]📏 Column width[white]
   [yellow]W[-]                   Toggle width limit for current column (50 chars)
+                    Without it, long values use the room other columns leave.
                     The table truncates long values. Enter reads them in full.
 
 [::b][blue]📊 Stats[white]
@@ -223,24 +224,35 @@ func wrapText(text string, maxWidth int) string {
 	return string(result)
 }
 
-// truncateText truncates text to maxWidth and adds ellipsis if needed
+// truncateText cuts text to maxWidth cells of the screen and marks the cut, if
+// there is room for that.
 func truncateText(text string, maxWidth int) string {
 	if maxWidth <= 0 {
 		return text
 	}
 
-	runes := []rune(text)
-	if len(runes) <= maxWidth {
+	// Measuring all of a very long text, each time it is painted, is slow.
+	start := text
+	if limit := 32 * maxWidth; len(text) > limit {
+		start = strings.ToValidUTF8(text[:limit], "")
+	} else if cellWidth(text) <= maxWidth {
 		return text
 	}
 
-	// Reserve 3 characters for ellipsis
-	if maxWidth <= 3 {
-		return string(runes[:maxWidth])
+	mark := "..."
+	if maxWidth <= len(mark) {
+		mark = ""
 	}
-
-	return string(runes[:maxWidth-3]) + "..."
+	runes := []rune(start)
+	tooWide := func(n int) bool { return cellWidth(string(runes[:n+1])) > maxWidth-len(mark) }
+	return string(runes[:sort.Search(len(runes), tooWide)]) + mark
 }
+
+var lineBreaksAndTabs = strings.NewReplacer("\n", " ", "\r", " ", "\t", " ")
+
+// oneLine puts text on a single line, for a place that is one line tall. tview
+// paints nothing for a tab, which would run the words around it together.
+func oneLine(text string) string { return lineBreaksAndTabs.Replace(text) }
 
 // formatCount renders a count with thousands separators, so a row tally stays
 // legible as it grows.
@@ -281,10 +293,4 @@ func progressBar(percent float64, width int) string {
 		filled = 1
 	}
 	return strings.Repeat("█", filled) + strings.Repeat("░", width-filled)
-}
-
-// runeCount returns the number of runes in s, an adequate stand-in for display
-// width when sizing a column.
-func runeCount(s string) int {
-	return utf8.RuneCountInString(s)
 }

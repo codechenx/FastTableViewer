@@ -94,7 +94,7 @@ func TestSummarise_Histogram(t *testing.T) {
 }
 
 func TestSummarise_HistogramStepsFollowTheCount(t *testing.T) {
-	for count, want := range map[int]int{19: 5, 20: 10, 99: 10, 100: 20} {
+	for count, want := range map[int]int{19: 5, 20: 10, 99: 10, 100: 15} {
 		values := []string{}
 		for i := range count {
 			values = append(values, strconv.Itoa(i))

@@ -45,7 +45,7 @@
 ftv brings spreadsheet-like functionality to your terminal with vim-inspired controls.
 
 - **Spreadsheet interface** - Navigate and view tabular data with frozen headers
-- **Smart parsing** - Automatically detects delimiters (CSV, TSV, custom separators)
+- **Smart parsing** - Automatically detects delimiters (CSV, TSV, custom separators) and reads quoted fields that hold line breaks
 - **Excel workbooks** - Open `.xlsx` and `.xlsm` files and switch between sheets
 - **Progressive loading** - Start viewing large files immediately while they load
 - **Gzip support** - Read compressed files directly
@@ -161,6 +161,8 @@ cat data.csv | ftv
 ps aux | ftv
 ```
 
+If you name a file, ftv opens it and leaves stdin alone, so it also works inside scripts and loops. Use `-` to name stdin.
+
 Specify a custom delimiter:
 
 ```bash
@@ -185,7 +187,7 @@ ftv file.vcf --skip-prefix "##"
 
 | Flag | Short | Description |
 |------|-------|-------------|
-| `--separator` | `-s` | Delimiter character (use `\t` for tab) |
+| `--separator` | `-s` | Delimiter, a single character (use `\t` for tab) |
 | `--sheet` | | Excel sheet to open first, by name or number (default: the first visible one) |
 | `--lines` | `-n` | Display only first N lines |
 | `--skip-prefix` | | Skip lines starting with prefix (comma-separated) |
@@ -329,7 +331,7 @@ ftv huge_dataset.csv --async=false
 
 ### Data Types and Sorting
 
-tv automatically detects column types and provides intelligent sorting.
+ftv automatically detects column types and provides intelligent sorting.
 
 **Type Detection:** When loading data, ftv analyzes each column to determine if it contains strings, numbers, or dates using a 90% confidence threshold.
 
@@ -344,6 +346,9 @@ tv automatically detects column types and provides intelligent sorting.
 - **Strings:** Alphabetical order
 - **Numbers:** Numeric order (supports integers, floats, scientific notation, thousands separators)
 - **Dates:** Chronological order (supports ISO-8601, US format, EU format, and more)
+- In number and date columns, and in columns of clock times, missing and unreadable values go last in both directions.
+
+**Day or month first:** `03/04/2024` can be either. ftv reads a whole column one way: day first if the first date that fits only one order has the day first, such as `25/12/2023`, and month first otherwise.
 
 ### Statistics and Visualization
 
@@ -390,8 +395,8 @@ Find text anywhere in your table with full highlighting support and powerful reg
 **Navigation in Search Dialog:**
 - Type your search query in the text field.
 - Press `Tab` to move between the search field, checkboxes, and buttons.
-- Press `Space` to toggle a checkbox when it is focused.
-- Press `Enter` from anywhere in the form to execute the search.
+- Press `Space` or `Enter` to toggle a checkbox when it is focused.
+- Press `Enter` in the text field or on `Search` to execute the search.
 - Press `Esc` to cancel and close the dialog.
 
 **Visual feedback:**
@@ -518,7 +523,7 @@ Navigate to filtered column → Press r
 
 ### Column width
 
-The table displays one line per record and truncates long values. `W` toggles a 50-character width limit for the current column. It does not wrap text or expand the column beyond its measured width.
+The table displays one line per record and truncates long values. A column with long values shows 48 characters, and more if the other columns leave room. `W` limits the current column to 50 characters, which gives that room back, and pressing it again removes the limit.
 
 Press `Enter` to read complete values in the row viewer.
 
@@ -609,8 +614,8 @@ ftv data.txt -s "|"
 # Semicolon-separated
 ftv data.txt -s ";"
 
-# Multiple spaces
-ftv data.txt -s "  "
+# Columns lined up with several spaces
+tr -s " " < data.txt | ftv -s " "
 ```
 
 ---

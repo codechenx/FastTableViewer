@@ -48,6 +48,7 @@ func main() {
 // to draw, not a second way to load.
 func runViewer(cmd *cobra.Command, cmdargs []string) {
 	fatalError(checkColumnSelection(args.ShowNum, args.HideNum))
+	fatalError(checkSeparator(args.Sep))
 	input, piped, err := resolveInput(cmdargs)
 	var intake Intake
 	if err == nil {
@@ -85,21 +86,23 @@ func runViewer(cmd *cobra.Command, cmdargs []string) {
 }
 
 // resolveInput decides where rows come from: the named file, or standard input
-// when something was piped in.
+// when something was piped in and no file, or "-", was named. Being given a pipe
+// is not enough: a script, a scheduler or a shell loop leaves one there that was
+// not meant for ftv.
 func resolveInput(cmdargs []string) (*sheetSet, bool, error) {
+	if len(cmdargs) > 0 && cmdargs[0] != "-" {
+		input, err := openInput(cmdargs[0], args.Sheet)
+		return input, false, err
+	}
+
 	info, err := os.Stdin.Stat()
 	if err != nil {
 		return nil, false, err
 	}
 
-	// A character device on stdin means nothing was piped in, so a file
-	// argument is required.
+	// A character device on stdin means nothing was piped in.
 	if info.Mode()&os.ModeCharDevice != 0 {
-		if len(cmdargs) < 1 {
-			return nil, false, errNoInput
-		}
-		input, err := openInput(cmdargs[0], args.Sheet)
-		return input, false, err
+		return nil, false, errNoInput
 	}
 
 	if args.Sheet != "" {
@@ -238,19 +241,15 @@ func refreshWhileLoading(app *tview.Application, s *sheet, done <-chan error, lo
 
 // placeCursor puts the table's cursor where the view has it, since taking in
 // rows can move the one it was on. Until the user moves, the cursor and the
-// scroll are held at the first row instead. Setting the offset matters even
-// when it is already zero: a table first painted with rows to spare otherwise
-// follows its end as more arrive.
+// scroll are held at the first row instead.
 func placeCursor() {
-	row, col := bufferTable.GetSelection()
 	if !userMovedCursor {
-		view.SetCursor(0, col)
+		_, col := bufferTable.GetSelection()
 		_, colOffset := bufferTable.GetOffset()
-		defer bufferTable.SetOffset(0, colOffset)
+		view.SetCursor(0, col)
+		bufferTable.SetOffset(0, colOffset)
 	}
-	if toRow, toCol := view.Cursor(); toRow != row || toCol != col {
-		bufferTable.Select(toRow, toCol)
-	}
+	bufferTable.Select(view.Cursor())
 }
 
 // showLoaded settles the screen once every row is in.

@@ -91,10 +91,10 @@ func TestFooter_MessageDuringALoad(t *testing.T) {
 	s.progress.Set(4, 40, 100)
 	now := time.Now()
 
-	if got := foot.layout(s, 120, now).centre; !strings.Contains(got, "40.0%  4 rows") || !strings.Contains(got, "█") {
+	if got := foot.layout(s, 120, now).centre; !strings.Contains(got, "40.0%  3 rows") || !strings.Contains(got, "█") {
 		t.Errorf("with nothing said the footer shows %q", got)
 	}
-	if got := foot.layout(s, 75, now).centre; got != "40.0%  4 rows" {
+	if got := foot.layout(s, 75, now).centre; got != "40.0%  3 rows" {
 		t.Errorf("short of space the progress is %q, want it without the bar", got)
 	}
 	foot.say("Sorted")

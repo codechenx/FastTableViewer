@@ -85,8 +85,6 @@ func drawUI() error {
 	bufferTable.SetBorders(false)
 	bufferTable.SetSeparator(tview.Borders.Vertical)             // Add subtle vertical separators
 	bufferTable.SetBordersColor(tcell.NewRGBColor(60, 100, 140)) // Subtle blue borders
-	rowFreeze, colFreeze := view.Freeze()
-	bufferTable.SetFixed(rowFreeze, colFreeze)
 	bufferTable.Select(0, 0)
 	bufferTable.SetSelectedStyle(tcell.Style{}.
 		Foreground(tcell.ColorWhite).
@@ -94,13 +92,21 @@ func drawUI() error {
 		Attributes(tcell.AttrBold))
 
 	//main page init with modern styling
-	var body tview.Primitive = bufferTable
+	var body tview.Primitive = dataTable{bufferTable}
 	if len(sheets.list) > 1 {
 		body = tview.NewFlex().SetDirection(tview.FlexRow).
-			AddItem(bufferTable, 0, 1, true).
+			AddItem(body, 0, 1, true).
 			AddItem(newSheetStrip(), 1, 0, false)
 	}
 	mainPage := framedTable{tview.NewFrame(body).SetBorders(0, 0, 0, 0, 0, 0)}
+	// A click beside a dialog would otherwise reach the table behind it, and take
+	// the keys there with it.
+	mainPage.SetMouseCapture(func(action tview.MouseAction, event *tcell.EventMouse) (tview.MouseAction, *tcell.EventMouse) {
+		if page, _ := UI.GetFrontPage(); page != "main" {
+			return action, nil
+		}
+		return action, event
+	})
 
 	//UI init - add pages to UI container
 	UI = tview.NewPages()
@@ -193,8 +199,10 @@ func drawUI() error {
 		// gg - go to first row
 		if event.Key() == tcell.KeyRune && event.Rune() == 'g' {
 			if pressedGTwice() {
-				bufferTable.Select(0, 0)
-				bufferTable.ScrollToBeginning()
+				_, col := bufferTable.GetSelection()
+				_, colOffset := bufferTable.GetOffset()
+				bufferTable.Select(0, col)
+				bufferTable.SetOffset(0, colOffset)
 			}
 			return nil
 		}
@@ -203,7 +211,6 @@ func drawUI() error {
 		if event.Key() == tcell.KeyRune && event.Rune() == 'G' {
 			_, col := bufferTable.GetSelection()
 			bufferTable.Select(visibleRows()-1, col)
-			bufferTable.ScrollToEnd()
 			return nil
 		}
 
@@ -337,7 +344,11 @@ func drawUI() error {
 					return nil
 				}
 				if event.Key() == tcell.KeyEnter {
-					if itemIndex, _ := form.GetFocusedItemIndex(); itemIndex >= 0 {
+					itemIndex, buttonIndex := form.GetFocusedItemIndex()
+					if buttonIndex >= 0 {
+						return event // for the button to answer
+					}
+					if itemIndex >= 0 {
 						item := form.GetFormItem(itemIndex)
 						if checkbox, ok := item.(*tview.Checkbox); ok {
 							checkbox.SetChecked(!checkbox.IsChecked())
@@ -512,8 +523,12 @@ func drawUI() error {
 					return nil
 				}
 				if event.Key() == tcell.KeyEnter {
+					itemIndex, buttonIndex := filterForm.GetFocusedItemIndex()
+					if buttonIndex >= 0 {
+						return event // for the button to answer
+					}
 					// If the dropdown has focus, let it handle the Enter key.
-					if itemIndex, _ := filterForm.GetFocusedItemIndex(); itemIndex >= 0 {
+					if itemIndex >= 0 {
 						if item := filterForm.GetFormItem(itemIndex); item != nil {
 							if _, ok := item.(*tview.DropDown); ok {
 								return event
@@ -633,10 +648,20 @@ func drawUI() error {
 	})
 	// Add mouse handler for scrolling and clicking
 	bufferTable.SetMouseCapture(func(action tview.MouseAction, event *tcell.EventMouse) (tview.MouseAction, *tcell.EventMouse) {
-		// Mark that user has interacted via mouse
+		// A second click soon after the first counts as a double one wherever it
+		// is, and the table does not answer to those.
+		if action == tview.MouseLeftDoubleClick {
+			action = tview.MouseLeftClick
+		}
+
 		if action == tview.MouseLeftClick {
-			userMovedCursor = true
 			foot.userActed()
+			// tview takes a click below the rows, or beside the columns, as one on
+			// row or column -1.
+			if row, column := bufferTable.CellAt(event.Position()); row < 0 || column < 0 {
+				return action, nil
+			}
+			userMovedCursor = true
 		}
 
 		// Handle mouse wheel scrolling
@@ -901,6 +926,15 @@ func showStatsDialog(summary columnSummary, columnName string, colType ColumnTyp
 				SetTextColor(tcell.NewRGBColor(150, 150, 150)), 1, 0, false).
 			AddItem(backdrop(), 0, 1, false), 0, 80, true).
 		AddItem(backdrop(), 0, 1, false)
+
+	// Nothing around the panel answers to keys, so a click there must not take
+	// them.
+	statsModal.SetMouseCapture(func(action tview.MouseAction, event *tcell.EventMouse) (tview.MouseAction, *tcell.EventMouse) {
+		if !statsContent.InRect(event.Position()) {
+			return action, nil
+		}
+		return action, event
+	})
 
 	// Add and show the stats dialog
 	statsModal.SetFullScreen(true)

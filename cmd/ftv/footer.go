@@ -6,6 +6,7 @@ import (
 	"slices"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/gdamore/tcell/v2"
 	"github.com/rivo/tview"
@@ -160,7 +161,16 @@ func paint(text string, color tcell.Color) string {
 	return tag + strings.ReplaceAll(text, "[", "["+tag) + "[-]"
 }
 
-func cellWidth(text string) int { return tview.TaggedStringWidth(escapeMarkup(text)) }
+// cellWidth returns how many cells of the screen text takes, which for Chinese,
+// Japanese and Korean characters is two each.
+func cellWidth(text string) int {
+	for i := 0; i < len(text); i++ {
+		if text[i] < ' ' || text[i] >= utf8.RuneSelf {
+			return tview.TaggedStringWidth(escapeMarkup(text))
+		}
+	}
+	return len(text)
+}
 
 func cutToWidth(text string, width int) string {
 	if cellWidth(text) <= width {

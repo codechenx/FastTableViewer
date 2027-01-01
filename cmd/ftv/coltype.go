@@ -15,6 +15,7 @@ const (
 	colTypeStr ColumnType = iota
 	colTypeFloat
 	colTypeDate
+	colTypeDayFirst // dates as well, in a column that writes 31/12/2024
 )
 
 // dateFormats is the one list of layouts the viewer recognises, most common
@@ -33,6 +34,9 @@ var dateFormats = []string{
 	"02 Jan 2006",         // DD Mon YYYY
 	"2006.01.02",          // Dotted date
 }
+
+// dayFirstFormats reads a date that fits both orders with the day first.
+var dayFirstFormats = append([]string{"02/01/2006"}, dateFormats...)
 
 // missingValues are the spellings treated as "no value" by every type, in lower
 // case. The buffer itself writes "NaN" when padding short rows, so it belongs
@@ -65,13 +69,15 @@ type columnTypeSpec struct {
 // columnTypes is the registry. Adding a type means adding one entry here;
 // detection, ordering and the type-cycling key all read from it.
 var columnTypes = map[ColumnType]columnTypeSpec{
-	colTypeStr:   {name: "Str"},
-	colTypeFloat: {name: "Num", parse: parseNumeric},
-	colTypeDate:  {name: "Date", parse: parseDateKey},
+	colTypeStr:      {name: "Str"},
+	colTypeFloat:    {name: "Num", parse: parseNumeric},
+	colTypeDate:     {name: "Date", parse: parseDateKey},
+	colTypeDayFirst: {name: "Date", parse: parseDayFirstKey},
 }
 
 // detectionOrder is the priority used when a column's values satisfy more than
-// one type. Dates are more specific than numbers, so they win.
+// one type. Dates are more specific than numbers, so they win. Which kind of
+// date a column holds is settled afterwards, by Buffer.dateType.
 var detectionOrder = []ColumnType{colTypeDate, colTypeFloat}
 
 // typeCycle is the order the 't' key walks through types.
@@ -191,15 +197,15 @@ func allDigits(s string) bool {
 
 // parseDate reports whether s is a date and returns its unix timestamp.
 func parseDate(s string) (int64, bool) {
-	t, ok := parseDateTime(s)
+	t, ok := parseDateTime(s, dateFormats)
 	if !ok {
 		return 0, false
 	}
 	return t.Unix(), true
 }
 
-// parseDateTime reads s in the first of dateFormats that fits it.
-func parseDateTime(s string) (time.Time, bool) {
+// parseDateTime reads s in the first of formats that fits it.
+func parseDateTime(s string, formats []string) (time.Time, bool) {
 	s = strings.TrimSpace(s)
 	if isMissing(s) {
 		return time.Time{}, false
@@ -213,7 +219,7 @@ func parseDateTime(s string) (time.Time, bool) {
 		return time.Time{}, false
 	}
 
-	for _, format := range dateFormats {
+	for _, format := range formats {
 		if t, err := time.Parse(format, s); err == nil {
 			return t, true
 		}
@@ -223,8 +229,13 @@ func parseDateTime(s string) (time.Time, bool) {
 
 // parseDateKey is the key dates are ordered by: unix seconds, with the fraction
 // that time.Parse accepts whether or not the layout mentions one.
-func parseDateKey(s string) (float64, bool) {
-	t, ok := parseDateTime(s)
+func parseDateKey(s string) (float64, bool) { return dateKey(s, dateFormats) }
+
+// parseDayFirstKey is parseDateKey for a column that writes the day first.
+func parseDayFirstKey(s string) (float64, bool) { return dateKey(s, dayFirstFormats) }
+
+func dateKey(s string, formats []string) (float64, bool) {
+	t, ok := parseDateTime(s, formats)
 	if !ok {
 		return 0, false
 	}
