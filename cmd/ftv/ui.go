@@ -42,9 +42,8 @@ func keyWorksNow(event *tcell.EventKey) (works bool, why string) {
 }
 
 // add stats data to stats table
-func drawStats(s statsSummary, t *tview.Table) {
+func drawStats(summaryData [][]string, t *tview.Table) {
 	t.Clear()
-	summaryData := s.getSummaryData()
 	rows, cols := len(summaryData), len(summaryData[0])
 
 	for r := 0; r < rows; r++ {
@@ -585,21 +584,8 @@ func drawUI() error {
 			app.ForceDraw()
 
 			// The values are those on screen, so a filter narrows the statistics.
-			var statsS statsSummary
-			summaryArray := view.ColumnValues(column)
-			columnName := view.ColumnName(column)
 			colType := view.ColType(column)
-
-			// Determine statistics type
-			if colType == colTypeFloat {
-				statsS = &ContinuousStats{}
-			} else {
-				statsS = &DiscreteStats{}
-			}
-			statsS.summary(summaryArray)
-
-			// Show statistics as a modal dialog with filter indication
-			showStatsDialog(statsS, columnName, colType)
+			showStatsDialog(summarise(view.ColumnValues(column), colType), view.ColumnName(column), colType)
 			foot.say("All Done")
 			return nil
 		}
@@ -775,9 +761,9 @@ func showHelpDialog() {
 
 // panelHeight is the height the stats panel needs for its contents, bounded by
 // the screen.
-func panelHeight(s statsSummary) int {
-	rows := len(s.getSummaryData()) + 2 // borders
-	if plot := strings.Count(s.getPlot(), "\n") + 3; plot > rows {
+func panelHeight(s columnSummary) int {
+	rows := len(s.table) + 2 // borders
+	if plot := strings.Count(s.plot, "\n") + 3; plot > rows {
 		rows = plot
 	}
 
@@ -796,7 +782,7 @@ func panelHeight(s statsSummary) int {
 }
 
 // showStatsDialog displays column statistics as a centered modal dialog
-func showStatsDialog(statsS statsSummary, columnName string, colType ColumnType) {
+func showStatsDialog(summary columnSummary, columnName string, colType ColumnType) {
 	// Create stats table
 	statsTable := tview.NewTable()
 	statsTable.SetSelectable(true, true)
@@ -804,7 +790,7 @@ func showStatsDialog(statsS statsSummary, columnName string, colType ColumnType)
 	statsTable.Select(0, 0)
 
 	// Draw statistics
-	drawStats(statsS, statsTable)
+	drawStats(summary.table, statsTable)
 
 	// Create border with title and modern styling
 	statsTable.SetBorder(true)
@@ -823,7 +809,7 @@ func showStatsDialog(statsS statsSummary, columnName string, colType ColumnType)
 
 	// Create plot view
 	plotView := tview.NewTextView().
-		SetText(statsS.getPlot()).
+		SetText(summary.plot).
 		SetTextAlign(tview.AlignLeft)
 	plotView.SetBorder(true)
 	plotView.SetTitle(" 📈 Visual Distribution ")
@@ -908,7 +894,7 @@ func showStatsDialog(statsS statsSummary, columnName string, colType ColumnType)
 		AddItem(backdrop(), 0, 1, false).
 		AddItem(tview.NewFlex().SetDirection(tview.FlexRow).
 			AddItem(backdrop(), 0, 1, false).
-			AddItem(statsContent, panelHeight(statsS), 0, true).
+			AddItem(statsContent, panelHeight(summary), 0, true).
 			AddItem(tview.NewTextView().
 				SetText("Press q or Esc to close").
 				SetTextAlign(tview.AlignCenter).

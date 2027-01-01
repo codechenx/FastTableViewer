@@ -8,7 +8,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ```sh
 pixi run go build -o ftv .          # build
-pixi run go test ./...              # all tests (~8s, 219 test funcs)
+pixi run go test ./...              # all tests (~9s, 217 test funcs)
 pixi run go test -race ./...        # what `make test` runs
 pixi run go test -run TestIntake_PreservesRowOrder -v ./...   # single test
 pixi run go build -o ftv ./cmd/ftv   # the command is not at the module root
@@ -26,7 +26,7 @@ Test fixtures live in `data/test/` at the repository root (reached from tests as
 
 ## Architecture
 
-One `package main` in `cmd/ftv/`, ~6.6k lines across 20 non-test files, no subpackages. The command lives in a subdirectory for one reason: `go install` names a binary after its directory, so this is what makes `go install …/cmd/ftv@latest` produce `ftv` rather than `FastTableViewer`. Work flows through five modules, each with a small interface and the complexity behind it.
+One `package main` in `cmd/ftv/`, ~6.5k lines across 20 non-test files, no subpackages. The command lives in a subdirectory for one reason: `go install` names a binary after its directory, so this is what makes `go install …/cmd/ftv@latest` produce `ftv` rather than `FastTableViewer`. Work flows through five modules, each with a small interface and the complexity behind it.
 
 ```
 ftv.go ──► Intake ──► Buffer ◄── ViewState ◄── ui.go
@@ -98,6 +98,7 @@ Owns the filters, the sort, the search and its matches, which columns are shown 
 `colTypeStr|colTypeFloat|colTypeDate`, with one registry entry per type in `columnTypes` carrying its display name and its parser. Detection, ordering and filter comparisons all go through that same parser, so they cannot disagree.
 
 - `parseNumeric` and `parseDate` are the single authorities; `isNumericValue`/`parseNumericValueFast`/`isDateValue`/`parseDateValueFast` are thin views on them.
+- `isMissing` is the one list of spellings that carry no value, whatever their capitals. `NaN` has to be on it: it would parse as a number, and nothing orders against it.
 - `dateFormats` is the one layout table. `parseDate`'s fast-path guard admits separators *or* letters, so month-name layouts stay eligible.
 - Commas must form valid thousands groups (`1,234.56` parses, `1,2,3` does not); underscores are free-form digit separators.
 - Detection samples (≤100 rows: all; otherwise first 50 + middle 25 + last 25), needs 90% agreement, and prefers `detectionOrder` (Date before Number). `t` walks `typeCycle`, and `chooseColType` records the choice so that detection leaves it alone.
@@ -112,11 +113,14 @@ Comparison operators (`>`, `<`, `>=`, `<=`) use the column type's parser, so dat
 
 ### Stats (`stats.go`)
 
-Both plots are horizontal bars drawn by `barChart`, bounded by `chartLabelWidth`/`chartBarWidth` so they fit the panel's pane. They went through asciigraph, which draws a *line* through the values, so a frequency distribution came out as a near-flat line; dropping it also dropped the dependency. `DiscreteStats.ranked` is the one frequency ordering, ties broken by value so runs agree, and `calculateMode` breaks ties the same way — reading the map's first maximum made the reported mode change between runs. `formatStat` keeps whole numbers whole rather than reporting a minimum of "25.0000".
+`summarise(values, colType)` is the whole interface: it returns a `columnSummary`, the rows of the panel's table and its plot as text. It replaced two types whose methods had to be called in order.
+
+- **Numbers are read with `parseNumeric`**, never another parser. The statistics used the `stats` package's own, which counted `1,234` as missing and let the `NaN` that pads a short row turn the mean and the sum into `NaN`.
+- `ranked` is the one frequency ordering, ties broken by value so runs agree, and `calculateMode` breaks ties the same way.
+- Both plots are horizontal bars drawn by `barChart`, bounded by `chartLabelWidth`/`chartBarWidth` so they fit the panel's pane. A line through the values, as asciigraph drew, says nothing about a frequency distribution.
+- `formatStat` keeps whole numbers whole rather than reporting a minimum of "25.0000".
 
 A dialog sizes itself with `panelHeight` and pads with `backdrop()` rather than `nil`: a nil Flex item paints nothing, so the table showed through around a panel.
-
-`statsSummary` has two adapters, `ContinuousStats` and `DiscreteStats`. Its interface carries an **ordering constraint**: `summary(col)` populates internal fields, so `getSummaryData()` and `getPlot()` return empty/"No data to plot" if called first. `ui.go` calls `summary` before `showStatsDialog`. This is the one module not yet deepened.
 
 ### Footer — the writing around the table (`footer.go`)
 
@@ -154,8 +158,7 @@ Table-driven subtests throughout, plus `regression_test.go`, which holds one tes
 
 Deliberately left alone; don't treat them as accidents:
 
-- `stats.go`'s four-method interface and its ordering constraint (above).
-- Symbols referenced only by their own tests: `selectBySearch`, `resizeCol`, `usefulInfo`, `S2F`, `uniqueChar`, `allIntItemEqual`, `getSummaryStr`.
+- Symbols referenced only by their own tests: `selectBySearch`, `resizeCol`, `usefulInfo`, `S2F`, `uniqueChar`, `allIntItemEqual`.
 - `lineFeed.next` keeps a `line == "\n"` check that can never fire, because `bufio.ScanLines` strips the newline. Genuinely blank lines therefore become rows. Preserved to avoid silently changing output; remove it only as a deliberate behaviour change.
 - `sepDetecor` is a stateless empty struct, so its methods could be plain functions.
 

@@ -34,19 +34,21 @@ var dateFormats = []string{
 	"2006.01.02",          // Dotted date
 }
 
-// missingValues are the spellings treated as "no value" by every type. The
-// buffer itself writes "NaN" when padding short rows, so it belongs here.
+// missingValues are the spellings treated as "no value" by every type, in lower
+// case. The buffer itself writes "NaN" when padding short rows, so it belongs
+// here.
 var missingValues = map[string]bool{
 	"":     true,
-	"NA":   true,
-	"N/A":  true,
-	"NaN":  true,
+	"na":   true,
+	"n/a":  true,
+	"nan":  true,
 	"null": true,
 }
 
-// isMissing reports whether s carries no value.
+// isMissing reports whether s carries no value, whatever its capitals and the
+// space around it.
 func isMissing(s string) bool {
-	return missingValues[s]
+	return missingValues[strings.ToLower(strings.TrimSpace(s))]
 }
 
 // columnTypeSpec is everything a column type knows about itself: what to call
