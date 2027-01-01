@@ -15,6 +15,7 @@ type Buffer struct {
 	sep          rune         // Column separator character
 	cont         [][]string   // Table content (rows x columns)
 	colType      []ColumnType // Column data types
+	chosenType   map[int]bool // Columns whose type the user picked; detection leaves them
 	rowLen       int          // Number of rows
 	colLen       int          // Number of columns
 	rowFreeze    int          // Number of frozen header rows (0 or 1)
@@ -258,26 +259,56 @@ func allClockTimes(rows [][]string, col int) bool {
 	return found
 }
 
-// getCol returns the ith column data as a string slice
-func (b *Buffer) getCol(i int) []string {
+// dims returns how many rows, the header included, and columns there are.
+func (b *Buffer) dims() (rows, cols int) {
 	b.mu.RLock()
 	defer b.mu.RUnlock()
-
-	result := make([]string, b.rowLen)
-	for rowI := 0; rowI < b.rowLen; rowI++ {
-		result[rowI] = cellAt(b.cont[rowI], i)
-	}
-	return result
+	return b.rowLen, b.colLen
 }
 
-// setColType sets the ith column's data type.
+// freeze returns how many rows and columns stay in place while scrolling.
+func (b *Buffer) freeze() (rows, cols int) {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	return b.rowFreeze, b.colFreeze
+}
+
+func (b *Buffer) setFreeze(rows, cols int) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.rowFreeze, b.colFreeze = rows, cols
+}
+
+// withRows runs f on the rows, the header included, while no load or sort can
+// change them. f must not call back into the buffer.
+func (b *Buffer) withRows(f func(rows [][]string)) {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	f(b.cont)
+}
+
+// setColType sets the ith column's data type, unless the user has picked one.
 func (b *Buffer) setColType(i int, t ColumnType) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if i < 0 || i >= len(b.colType) || b.chosenType[i] {
+		return
+	}
+	b.colType[i] = t
+}
+
+// chooseColType sets the type the user picked, which detection must not undo.
+func (b *Buffer) chooseColType(i int, t ColumnType) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if i < 0 || i >= len(b.colType) {
 		return
 	}
 	b.colType[i] = t
+	if b.chosenType == nil {
+		b.chosenType = map[int]bool{}
+	}
+	b.chosenType[i] = true
 }
 
 // getColType returns the ith column's data type.
@@ -389,49 +420,4 @@ func (b *Buffer) selectBySearch(s string) {
 			}
 		}
 	}
-}
-
-// filterByColumn returns a new buffer holding the rows whose value in one
-// column satisfies options. The matcher is compiled once for the whole scan.
-func (b *Buffer) filterByColumn(colIndex int, options FilterOptions) *Buffer {
-	b.mu.RLock()
-	defer b.mu.RUnlock()
-
-	filtered := createNewBuffer()
-	filtered.sep = b.sep
-	filtered.pad = b.pad
-	filtered.colLen = b.colLen
-	filtered.rowFreeze = b.rowFreeze
-	filtered.colFreeze = b.colFreeze
-	filtered.colType = make([]ColumnType, len(b.colType))
-	copy(filtered.colType, b.colType)
-
-	// Add header row if present
-	if b.rowFreeze > 0 && b.rowLen > 0 {
-		filtered.cont = append(filtered.cont, b.cont[0])
-		filtered.rowLen = 1
-	}
-
-	colType := colTypeStr
-	if colIndex >= 0 && colIndex < len(b.colType) {
-		colType = b.colType[colIndex]
-	}
-
-	matcher, err := CompileMatcher(options, colType)
-	if err != nil {
-		// An unusable pattern matches nothing, leaving just the header.
-		return filtered
-	}
-
-	for i := b.rowFreeze; i < b.rowLen; i++ {
-		if colIndex < 0 || colIndex >= b.colLen {
-			continue
-		}
-		if matcher.MatchCell(cellAt(b.cont[i], colIndex)) {
-			filtered.cont = append(filtered.cont, b.cont[i])
-			filtered.rowLen++
-		}
-	}
-
-	return filtered
 }

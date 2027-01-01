@@ -321,6 +321,11 @@ ftv huge_dataset.csv --async=false
 - Pipes show row count: `Loading... 5,234 rows` → `Loaded 10,000 rows`
 - Updates at 50 FPS for smooth rendering
 
+**Working while it loads:**
+- A filter shows matching rows as they arrive. If nothing matches by the end of the load, ftv removes the filter and says so.
+- A sort puts the rows loaded so far in order. Rows that arrive later go to the bottom, and everything is sorted once the load ends.
+- Column types are guessed from the rows so far and corrected at the end. A type you set with `t` stays.
+
 ### Data Types and Sorting
 
 tv automatically detects column types and provides intelligent sorting.
@@ -329,8 +334,10 @@ tv automatically detects column types and provides intelligent sorting.
 
 **Manual Type Toggle:** Press `t` to cycle through types for the current column:
 - String → Number → Date → String
+- A filter or sort on the column is applied again under the new type. If the filter then matches nothing, ftv removes it and says so.
 
 **Sorting Behavior:**
+- A sort stays in force when you add or remove filters, until you sort again.
 - **Strings:** Alphabetical order
 - **Numbers:** Numeric order (supports integers, floats, scientific notation, thousands separators)
 - **Dates:** Chronological order (supports ISO-8601, US format, EU format, and more)
@@ -368,7 +375,7 @@ Find text anywhere in your table with full highlighting support and powerful reg
 3. **Optional:** Press Tab to navigate to the checkboxes, then Space to enable:
     - **Use Regex**: for pattern matching with regular expressions.
     - **Case Sensitive**: for case-sensitive matching.
-4. Press Enter to execute the search.
+4. Press Enter to execute the search. If the pattern is not valid, the dialog stays open and its title says what is wrong.
 5. Navigate results with `n` (next) and `N` (previous).
 6. Press `Esc` to clear highlighting.
 
@@ -432,7 +439,7 @@ Show only rows where specific columns match your criteria. **Supports filtering 
 3. Use the dropdown to select an operator (e.g., `contains`, `equals`, `regex`, `>`).
 4. Enter the value to filter by.
 5. Optionally, check the `Case Sensitive` box.
-6. Press Enter to apply the filter.
+6. Press Enter to apply the filter. If the pattern is not valid, the dialog stays open and its title says what is wrong.
 7. **Repeat on other columns to add more filters**
 8. Press `r` on a filtered column to remove that column's filter
 

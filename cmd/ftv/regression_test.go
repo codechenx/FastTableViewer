@@ -160,17 +160,17 @@ func TestViewState_ColumnTypeSurvivesFiltering(t *testing.T) {
 
 	v := NewViewState(b)
 
-	rows, kept := v.ApplyFilter(0, FilterOptions{Query: "a", Operator: opContains})
+	rows, kept, _ := v.ApplyFilter(0, FilterOptions{Query: "a", Operator: opContains})
 	if !kept || rows == 0 {
 		t.Fatalf("filter kept %d rows (kept=%v), expected some", rows, kept)
 	}
 
-	want := v.CycleColType(1)
+	want, _ := v.CycleColType(1)
 	if got := v.ColType(1); got != want {
 		t.Errorf("ColType(1) = %v straight after cycling, want %v", got, want)
 	}
 
-	v.ClearAllFilters()
+	v.ClearFilter(0)
 	if got := v.ColType(1); got != want {
 		t.Errorf("ColType(1) = %v after clearing filters, want %v: "+
 			"the type was set on the filtered copy only", got, want)
@@ -188,7 +188,7 @@ func TestViewState_FilterMatchingNothingIsDiscarded(t *testing.T) {
 	b.rowFreeze = 1
 
 	v := NewViewState(b)
-	rows, kept := v.ApplyFilter(0, FilterOptions{Query: "zzz", Operator: opContains})
+	rows, kept, _ := v.ApplyFilter(0, FilterOptions{Query: "zzz", Operator: opContains})
 	if kept {
 		t.Error("a filter matching nothing should not be kept")
 	}
@@ -215,20 +215,17 @@ func TestViewState_SearchIsRecomputedWhenFiltersChange(t *testing.T) {
 	b.rowFreeze = 1
 
 	v := NewViewState(b)
-	if found := v.Search(MatchSpec{Query: "a"}); found == 0 {
+	if found, _ := v.Search(MatchSpec{Query: "a"}); found == 0 {
 		t.Fatal("expected matches for \"a\"")
 	}
 
-	if _, kept := v.ApplyFilter(0, FilterOptions{Query: "Anna", Operator: opEquals}); !kept {
+	if _, kept, _ := v.ApplyFilter(0, FilterOptions{Query: "Anna", Operator: opEquals}); !kept {
 		t.Fatal("expected the Anna filter to be kept")
 	}
 
-	// Every surviving match must be inside the filtered buffer.
-	rows, cols := v.Dims()
-	for _, r := range v.results {
-		if r.Row >= rows || r.Col >= cols {
-			t.Errorf("match at (%d,%d) is outside the %dx%d visible buffer", r.Row, r.Col, rows, cols)
-		}
+	// The header has one, and so has the only row left.
+	if got, want := allMatches(v), []SearchResult{{0, 0}, {1, 0}}; !reflect.DeepEqual(got, want) {
+		t.Errorf("matches = %v, want %v", got, want)
 	}
 }
 
@@ -259,42 +256,24 @@ func TestCreateNewBufferWithData_ReturnsIndependentBuffers(t *testing.T) {
 // Search folded case with a hand-rolled lowercaser that mapped only A-Z, while
 // filter used strings.ToLower, so the two disagreed on non-ASCII text.
 func TestSearchAndFilterFoldCaseIdentically(t *testing.T) {
-	b, err := createNewBufferWithData([][]string{{"City"}, {"ÉCOLE"}}, false)
-	if err != nil {
-		t.Fatal(err)
+	v := viewOf(t, []string{"City"}, []string{"ÉCOLE"})
+	if found, _ := v.Search(MatchSpec{Query: "école"}); found != 1 {
+		t.Errorf("case-insensitive search matched %d cells, want 1", found)
 	}
-	b.rowFreeze = 1
-
-	found := performSearch(b, MatchSpec{Query: "école"})
-	if len(found) != 1 {
-		t.Errorf("case-insensitive search matched %d cells, want 1", len(found))
-	}
-
-	filtered := b.filterByColumn(0, FilterOptions{Query: "école", Operator: opContains})
-	if got := filtered.rowLen - filtered.rowFreeze; got != 1 {
-		t.Errorf("case-insensitive filter kept %d rows, want 1", got)
+	if rows, _, _ := v.ApplyFilter(0, FilterOptions{Query: "école", Operator: opContains}); rows != 1 {
+		t.Errorf("case-insensitive filter kept %d rows, want 1", rows)
 	}
 }
 
 // The filter had no case-insensitive regex path at all: the pattern was always
 // matched against the raw cell, whatever the checkbox said.
 func TestFilterRegexHonoursCaseSensitivity(t *testing.T) {
-	b, err := createNewBufferWithData([][]string{{"Status"}, {"Active"}, {"inactive"}}, false)
-	if err != nil {
-		t.Fatal(err)
-	}
-	b.rowFreeze = 1
-
-	insensitive := b.filterByColumn(0, FilterOptions{Query: "^active$", Operator: opRegex})
-	if got := insensitive.rowLen - insensitive.rowFreeze; got != 1 {
-		t.Errorf("case-insensitive regex kept %d rows, want 1", got)
-	}
-
-	sensitive := b.filterByColumn(0, FilterOptions{
-		Query: "^active$", Operator: opRegex, CaseSensitive: true,
-	})
-	if got := sensitive.rowLen - sensitive.rowFreeze; got != 0 {
-		t.Errorf("case-sensitive regex kept %d rows, want 0", got)
+	for caseSensitive, want := range map[bool]int{false: 1, true: 0} {
+		v := viewOf(t, []string{"Status"}, []string{"Active"}, []string{"inactive"})
+		rows, _, err := v.ApplyFilter(0, FilterOptions{Query: "^active$", Operator: opRegex, CaseSensitive: caseSensitive})
+		if rows != want || err != nil {
+			t.Errorf("case-sensitive %v: kept %d rows, want %d (%v)", caseSensitive, rows, want, err)
+		}
 	}
 }
 
@@ -309,27 +288,13 @@ func TestCompileMatcher_ReportsBadRegex(t *testing.T) {
 // date as 0, so every row compared equal. The matcher now uses the column
 // type's own parser.
 func TestMatcher_ComparesDatesOnDateColumns(t *testing.T) {
-	b, err := createNewBufferWithData([][]string{
-		{"Event", "When"},
-		{"Early", "2024-01-15"},
-		{"Late", "2024-12-31"},
-	}, false)
-	if err != nil {
-		t.Fatal(err)
-	}
-	b.rowFreeze = 1
-	b.detectAllColumnTypes()
-
-	if got := b.getColType(1); got != colTypeDate {
+	v := viewOf(t, []string{"Event", "When"}, []string{"Early", "2024-01-15"}, []string{"Late", "2024-12-31"})
+	if got := v.ColType(1); got != colTypeDate {
 		t.Fatalf("column 1 detected as %v, want Date", type2name(got))
 	}
-
-	filtered := b.filterByColumn(1, FilterOptions{Query: "2024-06-01", Operator: opGT})
-	if got := filtered.rowLen - filtered.rowFreeze; got != 1 {
-		t.Fatalf("date comparison kept %d rows, want 1", got)
-	}
-	if filtered.cont[1][0] != "Late" {
-		t.Errorf("surviving row is %q, want \"Late\"", filtered.cont[1][0])
+	applyFilter(t, v, 1, FilterOptions{Query: "2024-06-01", Operator: opGT})
+	if got := v.ColumnValues(0); !reflect.DeepEqual(got, []string{"Late"}) {
+		t.Errorf("surviving rows = %v, want Late", got)
 	}
 }
 
@@ -493,7 +458,7 @@ func TestBuffer_HandlesRaggedRows(t *testing.T) {
 	b.detectAllColumnTypes()
 
 	for c := 0; c < b.colLen; c++ {
-		_ = b.getCol(c)
+		_ = tableColumn(b, c)
 		_ = b.getColType(c)
 		b.SortBy(c, false)
 	}
@@ -888,7 +853,7 @@ func TestFileDataCannotSetTerminalHyperlinks(t *testing.T) {
 				initView()
 				args.setDefault()
 				input := payload + ",value\n" + payload + ",ok\n"
-				b := view.Original()
+				b := view.BeginLoad()
 				if err := (Intake{Source: pipeSource(strings.NewReader(input)), Config: IntakeConfig{Sep: ','}}).Into(b); err != nil {
 					t.Fatal(err)
 				}
@@ -898,7 +863,7 @@ func TestFileDataCannotSetTerminalHyperlinks(t *testing.T) {
 				var primitive tview.Primitive = bufferTable
 				switch boundary {
 				case "footer":
-					view.ApplyFilter(0, FilterOptions{Query: payload, Operator: opContains})
+					applyFilter(t, view, 0, FilterOptions{Query: payload, Operator: opContains})
 					drawFooter(payload, payload, payload)
 					primitive = mainPage
 				case "stats":
@@ -964,7 +929,6 @@ func TestTableShowsMarkupAsLiteralData(t *testing.T) {
 				t.Fatal(err)
 			}
 			view = NewViewState(b)
-			view.MeasureColumns()
 			screen := tcell.NewSimulationScreen("UTF-8")
 			if err := screen.Init(); err != nil {
 				t.Fatal(err)
@@ -1042,7 +1006,7 @@ func TestRowViewerNavigatesFilteredAndSortedRecords(t *testing.T) {
 		t.Fatal(err)
 	}
 	view = NewViewState(buf)
-	view.ApplyFilter(1, FilterOptions{Query: "keep", Operator: opEquals})
+	applyFilter(t, view, 1, FilterOptions{Query: "keep", Operator: opEquals})
 	view.SortBy(0, false)
 	if err := drawUI(); err != nil {
 		t.Fatal(err)
@@ -1159,8 +1123,7 @@ func TestRowViewerShowsControlBytesWithoutChangingStoredValues(t *testing.T) {
 			t.Fatalf("raw control rune %q reached the text view", r)
 		}
 	}
-	field := (bufferContent{}).GetCell(1, 0).GetReference().(cellField)
-	if field.Name != name || field.Value != value || buf.cont[1][0] != value {
+	if got, _ := view.Cell(1, 0); view.ColumnName(0) != name || got != value || buf.cont[1][0] != value {
 		t.Fatal("displaying control bytes changed the original field")
 	}
 }
@@ -1244,44 +1207,50 @@ func TestColumnVisibilityRetainsInputAndSourceIndices(t *testing.T) {
 	args.setDefault()
 	args.HideNum = []int{2}
 	input := "id,secret,score\n1,hidden token,20\n2,other,10\n"
-	if err := (Intake{Source: pipeSource(strings.NewReader(input)), Config: args.intakeConfig()}).Into(view.Original()); err != nil {
+	if err := (Intake{Source: pipeSource(strings.NewReader(input)), Config: args.intakeConfig()}).Into(view.BeginLoad()); err != nil {
 		t.Fatal(err)
 	}
 	if err := drawUI(); err != nil {
 		t.Fatal(err)
 	}
-	if _, cols := view.Dims(); cols != 3 || bufferTable.GetColumnCount() != 2 {
-		t.Fatalf("source/display widths = %d/%d", cols, bufferTable.GetColumnCount())
+	if count := len(view.FileColumns()); count != 3 || view.HiddenColumns() != 1 || bufferTable.GetColumnCount() != 2 {
+		t.Fatalf("%d file columns, %d hidden, %d shown", count, view.HiddenColumns(), bufferTable.GetColumnCount())
 	}
-	if got := view.VisibleColumns(); !reflect.DeepEqual(got, []int{0, 2}) {
+	if got := shownFileColumns(view); !reflect.DeepEqual(got, []int{0, 2}) {
 		t.Fatalf("visible source columns = %v", got)
 	}
 	if got := strings.TrimSpace((bufferContent{}).GetCell(1, 1).Text); got != "20" {
 		t.Fatalf("second displayed value = %q", got)
 	}
-	if found := view.Search(MatchSpec{Query: "hidden token"}); found != 0 {
+	if found, _ := view.Search(MatchSpec{Query: "hidden token"}); found != 0 {
 		t.Fatalf("search returned %d matches in hidden column", found)
 	}
 	view.ClearSearch()
 	bufferTable.Select(1, 1)
 	bufferTable.InputHandler()(tcell.NewEventKey(tcell.KeyRune, 's', 0), func(p tview.Primitive) { app.SetFocus(p) })
-	if got := view.Visible().cont[1][2]; got != "10" {
-		t.Fatalf("sort used wrong source column, first score = %q", got)
+	if got, _ := view.Cell(1, 1); got != "10" {
+		t.Fatalf("sort used the wrong column, first score = %q", got)
 	}
 	bufferTable.InputHandler()(tcell.NewEventKey(tcell.KeyRune, 'W', 0), func(p tview.Primitive) { app.SetFocus(p) })
-	if _, ok := view.ColumnWidth(2); !ok {
-		t.Fatal("width setting did not use original column index")
+	if err := view.SetColumnVisibility([]bool{true, true, true}); err != nil {
+		t.Fatal(err)
 	}
-	if _, ok := view.ApplyFilter(1, FilterOptions{Query: "hidden token", Operator: opEquals}); !ok {
-		t.Fatal("filter on hidden source column failed")
+	if _, ok := view.ColumnWidth(2); !ok {
+		t.Fatal("the width limit did not stay with its column")
+	}
+	if _, ok, _ := view.ApplyFilter(1, FilterOptions{Query: "hidden token", Operator: opEquals}); !ok {
+		t.Fatal("the restored column could not be filtered")
+	}
+	if err := view.HideColumn(1); err != nil {
+		t.Fatal(err)
 	}
 	if view.DataRows() != 1 || view.FilterCount() != 1 {
-		t.Fatal("hiding changed filter semantics")
+		t.Fatal("hiding a column dropped its filter")
 	}
 	if err := view.SetColumnVisibility([]bool{true, true, true}); err != nil {
 		t.Fatal(err)
 	}
-	if view.Visible().cont[1][1] != "hidden token" || view.FilterCount() != 1 {
+	if got, _ := view.Cell(1, 1); got != "hidden token" || view.FilterCount() != 1 {
 		t.Fatal("restoring column lost its value or filter")
 	}
 }
@@ -1303,27 +1272,27 @@ func TestColumnPickerStagesChangesAndKeepsOneVisible(t *testing.T) {
 	app.SetFocus(bufferTable)
 	send(tcell.KeyRune, 'c')
 	send(tcell.KeyRune, ' ')
-	if len(view.VisibleColumns()) != 2 {
+	if visibleCols() != 2 {
 		t.Fatal("picker changed visibility before apply")
 	}
 	send(tcell.KeyEscape, 0)
-	if len(view.VisibleColumns()) != 2 || app.GetFocus() != bufferTable {
+	if visibleCols() != 2 || app.GetFocus() != bufferTable {
 		t.Fatal("cancel changed view or lost focus")
 	}
 	send(tcell.KeyRune, 'c')
 	send(tcell.KeyRune, ' ')
 	send(tcell.KeyRune, 'q')
-	if UI.GetPage("columnPicker") != nil || len(view.VisibleColumns()) != 2 || app.GetFocus() != bufferTable {
+	if UI.GetPage("columnPicker") != nil || visibleCols() != 2 || app.GetFocus() != bufferTable {
 		t.Fatal("q did not cancel the picker and discard staged changes")
 	}
 	send(tcell.KeyRune, 'c')
 	send(tcell.KeyRune, ' ')
 	send(tcell.KeyEnter, 0)
-	if !reflect.DeepEqual(view.VisibleColumns(), []int{1}) || app.GetFocus() != bufferTable {
-		t.Fatalf("apply failed: visible %v", view.VisibleColumns())
+	if !reflect.DeepEqual(shownFileColumns(view), []int{1}) || app.GetFocus() != bufferTable {
+		t.Fatalf("apply failed: visible %v", shownFileColumns(view))
 	}
 	send(tcell.KeyRune, 'x')
-	if !reflect.DeepEqual(view.VisibleColumns(), []int{1}) {
+	if !reflect.DeepEqual(shownFileColumns(view), []int{1}) {
 		t.Fatal("last column was hidden")
 	}
 	send(tcell.KeyRune, 'c')
@@ -1361,18 +1330,19 @@ func TestColumnVisibilityCLIValidationAndStreamingGrowth(t *testing.T) {
 		if test.invalid {
 			continue
 		}
-		if !reflect.DeepEqual(v.VisibleColumns(), test.want) {
-			t.Fatalf("visible = %v, want %v", v.VisibleColumns(), test.want)
+		if !reflect.DeepEqual(shownFileColumns(v), test.want) {
+			t.Fatalf("visible = %v, want %v", shownFileColumns(v), test.want)
 		}
 		if err := b.contAppendSli([]string{"3", "4", "5"}, false); err != nil {
 			t.Fatal(err)
 		}
-		want := append([]int(nil), test.want...)
+		v.RowsArrived()
+		want := slices.Clone(test.want)
 		if len(test.show) == 0 && !slices.Contains(test.hide, 3) {
 			want = append(want, 2)
 		}
-		if !reflect.DeepEqual(v.VisibleColumns(), want) {
-			t.Fatalf("grown visible = %v, want %v", v.VisibleColumns(), want)
+		if !reflect.DeepEqual(shownFileColumns(v), want) {
+			t.Fatalf("grown visible = %v, want %v", shownFileColumns(v), want)
 		}
 		snapshot := make([]bool, 2)
 		for _, column := range test.want {
@@ -1381,8 +1351,8 @@ func TestColumnVisibilityCLIValidationAndStreamingGrowth(t *testing.T) {
 		if err := v.SetColumnVisibility(snapshot); err != nil {
 			t.Fatalf("picker snapshot after growth: %v", err)
 		}
-		if !reflect.DeepEqual(v.VisibleColumns(), want) {
-			t.Fatalf("picker snapshot changed later columns: %v, want %v", v.VisibleColumns(), want)
+		if !reflect.DeepEqual(shownFileColumns(v), want) {
+			t.Fatalf("picker snapshot changed later columns: %v, want %v", shownFileColumns(v), want)
 		}
 	}
 }
@@ -1397,10 +1367,11 @@ func TestColumnSelectionWaitsForWiderStreamRows(t *testing.T) {
 	ready := make(chan struct{})
 	done := make(chan error, 1)
 	var once sync.Once
+	table := view.BeginLoad()
 	go func() {
 		done <- (Intake{Source: pipeSource(reader), Config: args.intakeConfig(), OnProgress: func(int, int64, int64) {
 			once.Do(func() { close(ready) })
-		}}).Into(view.Original())
+		}}).Into(table)
 	}()
 	if _, err := io.WriteString(writer, "a,b\n"+strings.Repeat("1,2\n", 9)); err != nil {
 		t.Fatal(err)
@@ -1438,22 +1409,23 @@ func TestColumnSelectionWaitsForWiderStreamRows(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("stream did not complete")
 	}
-	if err := validateLoadedColumns(view.Original()); err != nil {
+	view.EndLoad()
+	if err := validateLoadedColumns(table); err != nil {
 		t.Fatal(err)
 	}
-	if !reflect.DeepEqual(view.VisibleColumns(), []int{2}) {
-		t.Fatalf("late column not displayed: %v", view.VisibleColumns())
+	if !reflect.DeepEqual(shownFileColumns(view), []int{2}) {
+		t.Fatalf("late column not displayed: %v", shownFileColumns(view))
 	}
 	if got := strings.TrimSpace((bufferContent{}).GetCell(10, 0).Text); got != "late" {
 		t.Fatalf("late value = %q", got)
 	}
 	args.ShowNum = []int{4}
-	if err := validateLoadedColumns(view.Original()); err == nil {
+	if err := validateLoadedColumns(table); err == nil {
 		t.Fatal("missing column accepted at EOF")
 	}
 	args.ShowNum = nil
 	args.HideNum = []int{1, 2, 3}
-	if err := validateLoadedColumns(view.Original()); err == nil {
+	if err := validateLoadedColumns(table); err == nil {
 		t.Fatal("all columns hidden at EOF")
 	}
 }
@@ -1582,7 +1554,7 @@ func TestWorkbook_AStrayCellDoesNotWidenEveryRow(t *testing.T) {
 		if held := (int64(after.HeapAlloc) - int64(before.HeapAlloc)) >> 20; held > 20 {
 			t.Errorf("stray cell in row %d: %d rows hold %d MB", stray, rows, held)
 		}
-		if last := b.getCol(maxSheetCols - 1); len(last) != rows || last[stray-1] != "7" || last[rows/2] != "" {
+		if last := tableColumn(b, maxSheetCols-1); len(last) != rows || last[stray-1] != "7" || last[rows/2] != "" {
 			t.Errorf("stray cell in row %d: the last column is wrong", stray)
 		}
 	}
@@ -1597,11 +1569,14 @@ func TestWorkbook_MissingCellsMatchAsBlanks(t *testing.T) {
 		t.Fatal(err)
 	}
 	blank := MatchSpec{Query: "^$", Operator: opRegex}
-	if got := b.filterByColumn(1, blank).getCol(0); !reflect.DeepEqual(got, []string{"name", "b", ""}) {
-		t.Errorf("rows with a blank note = %q", got)
-	}
-	if got, want := performSearch(b, blank), []SearchResult{{3, 0}, {2, 1}, {3, 1}}; !reflect.DeepEqual(got, want) {
+	v := NewViewState(b)
+	searchFor(t, v, blank)
+	if got, want := allMatches(v), []SearchResult{{3, 0}, {2, 1}, {3, 1}}; !reflect.DeepEqual(got, want) {
 		t.Errorf("blank cells = %v, want %v", got, want)
+	}
+	applyFilter(t, v, 1, blank)
+	if got := v.ColumnValues(0); !reflect.DeepEqual(got, []string{"b", ""}) {
+		t.Errorf("rows with a blank note = %q", got)
 	}
 }
 
@@ -1791,12 +1766,12 @@ func TestSortBy_TimesAreOrderedByTime(t *testing.T) {
 			}
 			b.detectAllColumnTypes()
 			b.SortBy(0, false)
-			if got := b.getCol(0)[1:]; !reflect.DeepEqual(got, tt.want) {
+			if got := tableColumn(b, 0)[1:]; !reflect.DeepEqual(got, tt.want) {
 				t.Errorf("ascending = %q\nwant        %q", got, tt.want)
 			}
 			b.SortBy(0, true)
 			slices.Reverse(tt.want)
-			if got := b.getCol(0)[1:]; !reflect.DeepEqual(got, tt.want) {
+			if got := tableColumn(b, 0)[1:]; !reflect.DeepEqual(got, tt.want) {
 				t.Errorf("descending = %q\nwant         %q", got, tt.want)
 			}
 		})
@@ -1811,7 +1786,7 @@ func TestWorkbook_SkipLinesCountsFromExcelsFirstRow(t *testing.T) {
 	if err := (Intake{Source: rows, Config: IntakeConfig{SkipLines: 3}}).Into(b); err != nil {
 		t.Fatal(err)
 	}
-	if got := b.getCol(0); !reflect.DeepEqual(got, []string{"name", "1"}) {
+	if got := tableColumn(b, 0); !reflect.DeepEqual(got, []string{"name", "1"}) {
 		t.Errorf("rows = %q, want the header in row 4 first", got)
 	}
 }
@@ -1833,5 +1808,475 @@ func TestCellStyle_EastAsianDateLetters(t *testing.T) {
 		if got := parseCellStyle(164, code).render("45582", false); got != want {
 			t.Errorf("%s = %q, want %q", code, got, want)
 		}
+	}
+}
+
+// ============================================================
+// The view stays correct as rows, types, filters and sorts change
+// ============================================================
+
+// numberedRows feeds a sheet named Data with rows "row0", 0 and so on. It comes
+// up showing count of them, and more are sent with send.
+type numberedRows struct {
+	*viewerUnderTest
+	release chan []string
+	sent    int
+}
+
+func startNumberedRows(t *testing.T, count int) *numberedRows {
+	t.Helper()
+	d := &numberedRows{release: make(chan []string, 1000)}
+	d.release <- []string{"name", "n"}
+	go d.send(count)
+	d.viewerUnderTest = startViewerWhileLoading(t, &sheetSet{list: []*sheet{slowSheet("Data", d.release, io.EOF)}})
+	t.Cleanup(func() {
+		if d.release != nil {
+			close(d.release)
+		}
+	})
+	d.waitFor("the first rows", func() bool { return view.DataRows() == count })
+	return d
+}
+
+func (d *numberedRows) send(count int) {
+	rows := make([][]string, count)
+	for i := range rows {
+		rows[i] = []string{"row" + I2S(d.sent), I2S(d.sent)}
+		d.sent++
+	}
+	sendRows(d.release, rows...)
+}
+
+// sendRows sends rows so that all of them reach the table. The loader hands over
+// what it holds when a row comes after a report is due, so the last one waits.
+func sendRows(release chan<- []string, rows ...[]string) {
+	for _, row := range rows[:len(rows)-1] {
+		release <- row
+	}
+	time.Sleep(intakeReportInterval + 20*time.Millisecond)
+	release <- rows[len(rows)-1]
+}
+
+func (d *numberedRows) finish() {
+	d.t.Helper()
+	close(d.release)
+	d.release = nil
+	d.waitLoaded("Data")
+}
+
+func numbers(from, to int) (out []string) {
+	step := 1
+	if to < from {
+		step = -1
+	}
+	for n := from; n != to+step; n += step {
+		out = append(out, I2S(n))
+	}
+	return out
+}
+
+func startTable(t *testing.T, rows ...[]string) *viewerUnderTest {
+	t.Helper()
+	return startViewer(t, &sheetSet{list: []*sheet{fixedSheet("Data", rows...)}})
+}
+
+// With rows on screen but no column yet, a column key reached for column -1:
+// 'i' crashed.
+func TestView_ColumnKeysWaitForARequestedColumn(t *testing.T) {
+	v := startTable(t, []string{"a"}, []string{"1"}, []string{"2"})
+	v.on(func() {
+		if err := view.ConfigureColumns([]int{9}, nil); err != nil {
+			t.Error(err)
+		}
+	})
+	for _, key := range []any{'i', 's', 'S', 't', 'W', 'f', 'r', 'x', '/', 'l', 'w', '$', tcell.KeyEnter} {
+		v.press(key)
+		v.on(func() {
+			if app.GetFocus() != bufferTable {
+				t.Errorf("%v opened a dialog with no column to act on", key)
+			}
+			if statusMessage != "Waiting for selected columns" {
+				t.Errorf("%v: the footer says %q", key, statusMessage)
+			}
+		})
+	}
+	v.press('c') // the way out: choose a column that is there
+	v.on(func() {
+		if app.GetFocus() == bufferTable {
+			t.Error("the column picker did not open")
+		}
+	})
+}
+
+// A filter was worked out once, so rows that arrived later were left out of it
+// for good.
+func TestView_FilterKeepsUpWithALoad(t *testing.T) {
+	d := startNumberedRows(t, 20)
+	d.press('f', tcell.KeyTab, "row1", tcell.KeyEnter)
+	want := append([]string{"1"}, numbers(10, 19)...)
+	if got := d.column(1); !reflect.DeepEqual(got, want) {
+		t.Fatalf("the filter shows %v, want %v", got, want)
+	}
+
+	d.send(85) // up to row104
+	want = append(want, numbers(100, 104)...)
+	d.waitFor("the new matching rows", func() bool { return reflect.DeepEqual(shownColumn(1), want) })
+	d.finish()
+	if got := d.column(1); !reflect.DeepEqual(got, want) {
+		t.Errorf("once loaded the filter shows %v, want %v", got, want)
+	}
+}
+
+// Types were unknown until a load ended, so "> 5" fell back to "contains 5" and
+// showed the one row it should have hidden.
+func TestView_ComparisonWorksWhileLoading(t *testing.T) {
+	d := startNumberedRows(t, 20)
+	d.on(func() { applyFilter(t, view, 1, FilterOptions{Query: "5", Operator: opGT}) })
+	if got, want := d.column(1), numbers(6, 19); !reflect.DeepEqual(got, want) {
+		t.Errorf("n > 5 shows %v, want %v", got, want)
+	}
+	d.send(10)
+	d.finish()
+	if got, want := d.column(1), numbers(6, 29); !reflect.DeepEqual(got, want) {
+		t.Errorf("once loaded n > 5 shows %v, want %v", got, want)
+	}
+}
+
+// Detection at the end of a load settles what the first rows could not, and the
+// filter has to follow it.
+func TestView_FilterFollowsACorrectedType(t *testing.T) {
+	release := make(chan []string, 1000)
+	release <- []string{"n"}
+	go sendRows(release, slices.Repeat([][]string{{"unknown"}}, 12)...)
+	v := startViewerWhileLoading(t, &sheetSet{list: []*sheet{slowSheet("Data", release, io.EOF)}})
+	v.waitFor("the first rows", func() bool { return view.DataRows() == 12 })
+	v.on(func() { applyFilter(t, view, 0, FilterOptions{Query: "5", Operator: opGT}) })
+	for n := range 400 {
+		release <- []string{I2S(n)}
+	}
+	close(release)
+	v.waitLoaded("Data")
+	// Too few of the sampled cells are numbers for the column to be one.
+	v.on(func() {
+		if got := view.ColType(0); got != colTypeStr {
+			t.Fatalf("setup: the column is %s", type2name(got))
+		}
+	})
+	v.press('t')
+	if got, want := v.column(0), numbers(6, 399); !reflect.DeepEqual(got, want) {
+		t.Errorf("as numbers, n > 5 shows %d rows from %v, want %d", len(got), got[:min(3, len(got))], len(want))
+	}
+}
+
+// A filter that matched nothing was refused even while the rows it would match
+// were still to come.
+func TestView_FilterWithNoMatchesYetWaitsForTheLoad(t *testing.T) {
+	d := startNumberedRows(t, 20)
+	d.press('f', tcell.KeyTab, "row25", tcell.KeyEnter)
+	if got := d.column(1); len(got) != 0 {
+		t.Errorf("the filter shows %v before anything matches", got)
+	}
+	d.send(10)
+	d.waitFor("the matching row", func() bool { return reflect.DeepEqual(shownColumn(1), []string{"25"}) })
+	d.finish()
+	if got := d.column(1); !reflect.DeepEqual(got, []string{"25"}) {
+		t.Errorf("once loaded the filter shows %v", got)
+	}
+}
+
+func TestView_FilterThatNeverMatchesIsRemovedWhenLoaded(t *testing.T) {
+	for _, header := range []int{0, -1} {
+		d := startNumberedRows(t, 20)
+		d.on(func() {
+			applyFreezeMode(view.table, header)
+			applyFilter(t, view, 0, FilterOptions{Query: "row1", Operator: opContains})
+			applyFilter(t, view, 1, FilterOptions{Query: "nothing", Operator: opContains})
+			if view.FilterCount() != 2 {
+				t.Errorf("%d filters are on, want both", view.FilterCount())
+			}
+		})
+		d.finish()
+		if got, want := d.column(1), append([]string{"1"}, numbers(10, 19)...); !reflect.DeepEqual(got, want) {
+			t.Errorf("header %d: the table shows %v, want the earlier filter's %v", header, got, want)
+		}
+		d.on(func() {
+			if _, there := view.FilterAt(0); !there || view.FilterCount() != 1 {
+				t.Errorf("header %d: the wrong filter was removed", header)
+			}
+			if !strings.Contains(statusMessage, "No rows match") {
+				t.Errorf("header %d: the footer says %q", header, statusMessage)
+			}
+		})
+	}
+}
+
+// With no header there is no row left to keep the keys working on.
+func TestView_AnEmptyFilteredTableCanBeReset(t *testing.T) {
+	d := startNumberedRows(t, 20)
+	d.on(func() {
+		applyFreezeMode(view.table, -1)
+		applyFilter(t, view, 0, FilterOptions{Query: "nothing", Operator: opContains})
+		bufferTable.Select(0, 0)
+	})
+	d.press('i', tcell.KeyEsc, 's', 'n', 'r')
+	d.on(func() {
+		if view.Filtered() {
+			t.Error("r did not remove the filter")
+		}
+	})
+}
+
+// The type picked with 't' was replaced by detection when the load ended.
+func TestView_ChosenTypeOutlivesTheLoad(t *testing.T) {
+	d := startNumberedRows(t, 20)
+	var chosen ColumnType
+	d.on(func() {
+		bufferTable.Select(1, 1)
+		for view.ColType(1) != colTypeStr {
+			view.CycleColType(1)
+		}
+		chosen = view.ColType(1)
+	})
+	d.send(40)
+	d.finish()
+	d.on(func() {
+		if got := view.ColType(1); got != chosen {
+			t.Errorf("the column became %s", type2name(got))
+		}
+	})
+}
+
+// Sorting left the matches where they had been, on other rows' cells.
+func TestView_SortFindsTheMatchesAgain(t *testing.T) {
+	v := startTable(t, []string{"name", "n"}, []string{"pear", "3"}, []string{"apple", "1"}, []string{"pear", "2"})
+	v.press('/', "pear", tcell.KeyEnter, 'n')
+	v.on(func() { bufferTable.Select(1, 1) })
+	v.press('s')
+	v.on(func() {
+		for row, want := range []bool{false, false, true, true} {
+			if got, _ := view.MatchAt(row, 0); got != want {
+				t.Errorf("row %d highlighted = %v, want %v", row, got, want)
+			}
+		}
+		if match, _ := view.CurrentMatch(); match.Row != 2 || view.MatchIndex() != 1 {
+			t.Errorf("the current match is %d, on row %d; want the first", view.MatchIndex(), match.Row)
+		}
+		if row, col := bufferTable.GetSelection(); row != 1 || col != 1 {
+			t.Errorf("sorting moved the cursor to %d, %d", row, col)
+		}
+	})
+}
+
+func TestView_MatchesGrowWithALoad(t *testing.T) {
+	d := startNumberedRows(t, 20)
+	d.press('/', "1", tcell.KeyEnter, 'n', 'n') // name column: row1, row10, row11
+	current := func() (value string, index, count int) {
+		match, _ := view.CurrentMatch()
+		value, _ = view.Cell(match.Row, match.Col)
+		return value, view.MatchIndex(), view.MatchCount()
+	}
+	d.on(func() {
+		if value, index, count := current(); value != "row11" || index != 3 || count != 22 {
+			t.Errorf("before: %s is match %d of %d", value, index, count)
+		}
+	})
+	d.send(2) // row20 and row21
+	d.waitFor("the new matches", func() bool { return view.MatchCount() == 24 })
+	d.finish()
+	d.on(func() {
+		if value, index, count := current(); value != "row11" || index != 3 || count != 24 {
+			t.Errorf("after: %s is match %d of %d", value, index, count)
+		}
+	})
+}
+
+// A sort made under a filter was lost with the filter.
+func TestView_SortOutlivesAFilter(t *testing.T) {
+	v := startTable(t, []string{"name", "n"}, []string{"pear", "3"}, []string{"apple", "1"}, []string{"fig", "2"}, []string{"plum", "4"})
+	v.press('f', tcell.KeyTab, "p", tcell.KeyEnter, 'l', 'S')
+	if got, want := v.column(1), []string{"4", "3", "1"}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("sorted under the filter: %v, want %v", got, want)
+	}
+	v.press('h', 'r')
+	if got, want := v.column(1), numbers(4, 1); !reflect.DeepEqual(got, want) {
+		t.Errorf("without the filter: %v, want %v", got, want)
+	}
+}
+
+// Rows that arrived after a sort stayed unsorted at the bottom.
+func TestView_SortIsAppliedAgainOnceLoaded(t *testing.T) {
+	for _, moved := range []bool{true, false} {
+		d := startNumberedRows(t, 20)
+		d.on(func() { bufferTable.Select(0, 1) })
+		if !moved {
+			d.on(func() { userMovedCursor = false })
+		}
+		d.press('S')
+		if moved {
+			d.on(func() { bufferTable.Select(3, 1) }) // on 17
+		}
+		d.send(5)
+		want := append(numbers(19, 0), numbers(20, 24)...)
+		d.waitFor("the new rows, at the bottom", func() bool { return reflect.DeepEqual(shownColumn(1), want) })
+		d.finish()
+		if got, want := d.column(1), numbers(24, 0); !reflect.DeepEqual(got, want) {
+			t.Errorf("once loaded: %v, want %v", got, want)
+		}
+		d.on(func() {
+			row, _ := bufferTable.GetSelection()
+			if moved && row != 8 {
+				t.Errorf("the cursor is on row %d, and the row it was on went to 8", row)
+			}
+			if !moved && row != 0 {
+				t.Errorf("the cursor left the top for row %d", row)
+			}
+		})
+	}
+}
+
+// 't' changed what a column means without looking again at what depended on it.
+func TestView_ChangingATypeAppliesItToTheFilterAndTheSort(t *testing.T) {
+	v := startTable(t, []string{"n"}, []string{"10"}, []string{"9"}, []string{"x5"}, []string{"100"}, []string{"y"}, []string{"5"})
+	v.on(func() {
+		if got := view.ColType(0); got != colTypeStr {
+			t.Fatalf("setup: the column is %s", type2name(got))
+		}
+	})
+	v.press('s')
+	if got, want := v.column(0), []string{"10", "100", "5", "9", "x5", "y"}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("as text: %v, want %v", got, want)
+	}
+	v.on(func() { applyFilter(t, view, 0, FilterOptions{Query: "5", Operator: opGTE}) })
+	if got, want := v.column(0), []string{"5", "x5"}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("as text, >= 5 is contains 5: %v, want %v", got, want)
+	}
+	v.press('t')
+	if got, want := v.column(0), []string{"5", "9", "10", "100"}; !reflect.DeepEqual(got, want) {
+		t.Errorf("as numbers: %v, want %v", got, want)
+	}
+	v.press('t') // no cell is a date, so nothing can match
+	v.on(func() {
+		if view.Filtered() || view.DataRows() != 6 {
+			t.Errorf("the filter that matches nothing stayed, leaving %d rows", view.DataRows())
+		}
+		if !strings.Contains(statusMessage, "No rows match") {
+			t.Errorf("the footer says %q", statusMessage)
+		}
+	})
+}
+
+// A column kept the alignment of the type it used to have.
+func TestView_ChangingATypeRealignsTheColumn(t *testing.T) {
+	v := startTable(t, []string{"n"}, []string{"1"}, []string{"2"})
+	for range 3 {
+		v.on(func() {
+			view.CycleColType(0)
+			if right := view.Layout(0).rightAlign; right != (view.ColType(0) != colTypeStr) {
+				t.Errorf("a %s column is right-aligned = %v", type2name(view.ColType(0)), right)
+			}
+		})
+	}
+}
+
+// A pattern that does not compile closed the form and was reported as finding
+// nothing.
+func TestView_InvalidPatternKeepsTheFormOpen(t *testing.T) {
+	v := startTable(t, []string{"name"}, []string{"pear"}, []string{"fig"})
+	regexByHand := map[string][]any{
+		"search": {'/', "(", tcell.KeyTab, ' ', tcell.KeyBacktab, tcell.KeyEnter},
+		"filter": {'f', tcell.KeyEnter, tcell.KeyDown, tcell.KeyDown, tcell.KeyDown, tcell.KeyDown, tcell.KeyEnter, tcell.KeyTab, "(", tcell.KeyEnter},
+	}
+	for form, keys := range regexByHand {
+		v.press(keys...)
+		if text := v.text(); !strings.Contains(text, "missing closing )") || strings.Contains(text, "(?i)") {
+			t.Errorf("the %s form does not say what is wrong:\n%s", form, text)
+		}
+		v.press("fig)", tcell.KeyEnter) // mend it
+		v.on(func() {
+			if app.GetFocus() != bufferTable {
+				t.Errorf("the %s form stayed open on a good pattern", form)
+			}
+		})
+	}
+	v.on(func() {
+		if view.DataRows() != 1 || view.MatchCount() != 1 {
+			t.Errorf("%d rows and %d matches, want one of each", view.DataRows(), view.MatchCount())
+		}
+	})
+}
+
+// A load that ends while another sheet is on screen still has its own view to
+// settle.
+func TestView_SettlesOffScreen(t *testing.T) {
+	release := make(chan []string, 100)
+	release <- []string{"n"}
+	v := startViewer(t, &sheetSet{list: []*sheet{
+		fixedSheet("First", []string{"a"}, []string{"1"}),
+		slowSheet("Slow", release, io.EOF),
+	}})
+	v.press(tcell.KeyTab)
+	rows := [][]string{}
+	for _, n := range numbers(0, 19) {
+		rows = append(rows, []string{n})
+	}
+	sendRows(release, rows...)
+	v.waitFor("the first rows", func() bool { return view.DataRows() == 20 })
+	v.press('S', 'j', 'j')
+	v.on(func() { applyFilter(t, view, 0, FilterOptions{Query: "1", Operator: opContains}) })
+	v.press(tcell.KeyTab)
+	release <- []string{"21"}
+	release <- []string{"22"}
+	close(release)
+	v.waitFor("the other sheet to load", func() bool { _, _, _, done := sheets.list[1].progress.Snapshot(); return done })
+	v.press(tcell.KeyTab)
+	want := append(append([]string{"21"}, numbers(19, 10)...), "1")
+	if got := v.column(0); !reflect.DeepEqual(got, want) {
+		t.Errorf("the sheet shows %v, want %v", got, want)
+	}
+}
+
+// The row viewer counted rows by itself, so once a load ended and the rows
+// were sorted or filtered again it stepped to unrelated ones, or off the end.
+func TestView_RowViewerStaysOnItsRow(t *testing.T) {
+	d := startNumberedRows(t, 20)
+	d.on(func() { bufferTable.Select(1, 1) })
+	d.press('S', 'j', 'j', tcell.KeyEnter) // on 17, after 19 and 18
+	reader := func() (text string) {
+		d.on(func() { text = app.GetFocus().(*tview.TextView).GetText(true) })
+		return text
+	}
+	if text := reader(); !strings.Contains(text, "row17") {
+		t.Fatalf("setup: the viewer shows %q", text)
+	}
+	d.send(5)
+	d.finish()
+	d.press('n')
+	if text := reader(); !strings.Contains(text, "row16") {
+		t.Errorf("after row17 comes %q, want row16", text)
+	}
+
+	// Fewer rows than there were when it opened.
+	d.on(func() { applyFilter(t, view, 0, FilterOptions{Query: "row16", Operator: opEquals}) })
+	d.press('p', 'n', 'n')
+	if text := reader(); !strings.Contains(text, "row16") {
+		t.Errorf("the only row left is row16, and the viewer shows %q", text)
+	}
+}
+
+// Rows were on screen as soon as the loader had them, and columns only once the
+// view had looked again, so for a moment a sheet had rows and nothing in them.
+func TestView_RowsAndColumnsAppearTogether(t *testing.T) {
+	b := createNewBuffer()
+	v := NewViewState(b)
+	table := v.BeginLoad()
+	if err := table.appendRows([][]string{{"a", "b"}, {"1", "2"}}, false); err != nil {
+		t.Fatal(err)
+	}
+	if rows, cols := v.Dims(); rows != 0 || cols != 0 {
+		t.Errorf("before the view took them in there are %d rows and %d columns", rows, cols)
+	}
+	v.RowsArrived()
+	if rows, cols := v.Dims(); rows != 2 || cols != 2 {
+		t.Errorf("after it did there are %d rows and %d columns", rows, cols)
 	}
 }

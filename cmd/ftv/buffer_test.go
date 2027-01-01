@@ -215,46 +215,15 @@ func TestBuffer_SortByNum(t *testing.T) {
 // Buffer Query Tests
 // ========================================
 
-func TestBuffer_getCol(t *testing.T) {
-	type args struct {
-		i int
-	}
-	testBuffer, _ := createNewBufferWithData([][]string{{"a", "b", "c"}, {"1", "2", "3"}, {"4", "5", "6"}}, true)
-	tests := []struct {
-		name string
-		b    *Buffer
-		args args
-		want []string
-	}{
-		{"Get first column", testBuffer, args{i: 0}, []string{"a", "1", "4"}},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			if got := tt.b.getCol(tt.args.i); !reflect.DeepEqual(got, tt.want) {
-				t.Errorf("Buffer.getCol() = %v, want %v", got, tt.want)
-			}
-		})
-	}
-}
-
-func TestBuffer_GetCol(t *testing.T) {
-	b := createNewBuffer()
-	_ = b.contAppendSli([]string{"A", "B", "C"}, false)
-	_ = b.contAppendSli([]string{"1", "2", "3"}, false)
-	_ = b.contAppendSli([]string{"X", "Y", "Z"}, false)
-
-	col := b.getCol(1)
-	expected := []string{"B", "2", "Y"}
-
-	if len(col) != len(expected) {
-		t.Errorf("getCol() returned %d elements, want %d", len(col), len(expected))
-	}
-
-	for i, val := range col {
-		if val != expected[i] {
-			t.Errorf("getCol()[%d] = %s, want %s", i, val, expected[i])
+// tableColumn returns one column as the table holds it, header included.
+func tableColumn(b *Buffer, col int) []string {
+	values := []string{}
+	b.withRows(func(rows [][]string) {
+		for _, row := range rows {
+			values = append(values, cellAt(row, col))
 		}
-	}
+	})
+	return values
 }
 
 func TestBuffer_GetColType(t *testing.T) {
@@ -303,7 +272,7 @@ func TestBuffer_ConcurrentAccess(t *testing.T) {
 	done := make(chan bool)
 	for i := 0; i < 10; i++ {
 		go func() {
-			_ = b.getCol(0)
+			_ = tableColumn(b, 0)
 			done <- true
 		}()
 	}

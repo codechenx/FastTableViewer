@@ -92,10 +92,11 @@ func startViewer(t *testing.T, set *sheetSet) *viewerUnderTest {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := intake.Into(start.view.Original()); err != nil {
+	if err := intake.Into(start.view.BeginLoad()); err != nil {
 		t.Fatal(err)
 	}
 	start.progress.Finish()
+	start.view.EndLoad()
 	view = start.view
 	if err := drawUI(); err != nil {
 		t.Fatal(err)
@@ -157,22 +158,47 @@ func (v *viewerUnderTest) on(f func()) {
 	}
 }
 
+// press sends keys as the event loop does, from the root down, so that a dialog
+// sees them before its fields do. A string is typed a character at a time.
 func (v *viewerUnderTest) press(keys ...any) {
 	v.t.Helper()
-	for _, key := range keys {
-		var event *tcell.EventKey
-		switch k := key.(type) {
-		case rune:
-			event = tcell.NewEventKey(tcell.KeyRune, k, tcell.ModNone)
-		case tcell.Key:
-			event = tcell.NewEventKey(k, 0, tcell.ModNone)
-		}
+	send := func(key tcell.Key, r rune) {
 		v.on(func() {
-			if handler := app.GetFocus().InputHandler(); handler != nil {
-				handler(event, func(p tview.Primitive) { app.SetFocus(p) })
-			}
+			UI.InputHandler()(tcell.NewEventKey(key, r, tcell.ModNone), func(p tview.Primitive) { app.SetFocus(p) })
 		})
 	}
+	for _, key := range keys {
+		switch k := key.(type) {
+		case rune:
+			send(tcell.KeyRune, k)
+		case string:
+			for _, r := range k {
+				send(tcell.KeyRune, r)
+			}
+		case tcell.Key:
+			send(k, 0)
+		default:
+			v.t.Fatalf("press cannot send %T", key)
+		}
+	}
+}
+
+// column is what the table shows in one screen column, without the header.
+func (v *viewerUnderTest) column(col int) (values []string) {
+	v.t.Helper()
+	v.on(func() { values = shownColumn(col) })
+	return values
+}
+
+// shownColumn is column for a function that is already on the event loop.
+func shownColumn(col int) []string {
+	values := []string{}
+	first, _ := view.Freeze()
+	for row := first; row < visibleRows(); row++ {
+		value, _ := view.Cell(row, col)
+		values = append(values, value)
+	}
+	return values
 }
 
 // waitFor polls a condition on the event loop.
@@ -231,23 +257,25 @@ func TestSheets_KeepTheirStateAcrossSwitches(t *testing.T) {
 
 	v.press('l', 'S', 'x') // sort by Sales, largest first, then hide it
 	v.on(func() {
-		view.ApplyFilter(0, FilterOptions{Query: "t", Operator: opContains})
-		view.Search(MatchSpec{Query: "East", Operator: opContains})
+		applyFilter(t, view, 0, FilterOptions{Query: "t", Operator: opContains})
+		searchFor(t, view, MatchSpec{Query: "East", Operator: opContains})
 		bufferTable.Select(2, 1)
 	})
 	type state struct {
-		rows               [][]string
-		columns            []int
-		filters, matches   int
-		row, col, original int
+		cells            [][]string
+		columns          []int
+		filters, matches int
+		row, col, loaded int
 	}
 	snapshot := func() (s state) {
 		v.on(func() {
-			s.rows = view.Visible().cont
-			s.columns = view.VisibleColumns()
+			for col := range visibleCols() {
+				s.cells = append(s.cells, shownColumn(col))
+			}
+			s.columns = shownFileColumns(view)
 			s.filters, s.matches = view.FilterCount(), view.MatchCount()
 			s.row, s.col = bufferTable.GetSelection()
-			s.original = view.Original().rowLen
+			s.loaded, _ = view.table.dims()
 		})
 		return s
 	}
@@ -259,7 +287,7 @@ func TestSheets_KeepTheirStateAcrossSwitches(t *testing.T) {
 	v.press(tcell.KeyTab)
 	v.waitLoaded("Q1")
 	q1 := snapshot()
-	if q1.filters != 0 || q1.matches != 0 || q1.row != 0 || q1.col != 0 || len(q1.columns) != 2 || q1.original != 4 {
+	if q1.filters != 0 || q1.matches != 0 || q1.row != 0 || q1.col != 0 || len(q1.columns) != 2 || q1.loaded != 4 {
 		t.Errorf("Q1 inherited state from Summary: %+v", q1)
 	}
 	if text := v.text(); !strings.Contains(text, "Pen") || !strings.Contains(text, "[Q1]") || !strings.Contains(text, "2/4") {

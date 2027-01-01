@@ -362,7 +362,7 @@ func TestWorkbook_LoadsThroughIntake(t *testing.T) {
 			}
 			got := make([][]string, b.rowLen)
 			for column := 0; column < b.colLen; column++ {
-				for row, value := range b.getCol(column) {
+				for row, value := range tableColumn(b, column) {
 					got[row] = append(got[row], value)
 				}
 			}

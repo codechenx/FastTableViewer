@@ -8,7 +8,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ```sh
 pixi run go build -o ftv .          # build
-pixi run go test ./...              # all tests (~2s, 186 test funcs)
+pixi run go test ./...              # all tests (~4s, 206 test funcs)
 pixi run go test -race ./...        # what `make test` runs
 pixi run go test -run TestIntake_PreservesRowOrder -v ./...   # single test
 pixi run go build -o ftv ./cmd/ftv   # the command is not at the module root
@@ -26,7 +26,7 @@ Test fixtures live in `data/test/` at the repository root (reached from tests as
 
 ## Architecture
 
-One `package main` in `cmd/ftv/`, ~6.3k lines across 19 non-test files, no subpackages. The command lives in a subdirectory for one reason: `go install` names a binary after its directory, so this is what makes `go install …/cmd/ftv@latest` produce `ftv` rather than `FastTableViewer`. Work flows through five modules, each with a small interface and the complexity behind it.
+One `package main` in `cmd/ftv/`, ~6.6k lines across 19 non-test files, no subpackages. The command lives in a subdirectory for one reason: `go install` names a binary after its directory, so this is what makes `go install …/cmd/ftv@latest` produce `ftv` rather than `FastTableViewer`. Work flows through five modules, each with a small interface and the complexity behind it.
 
 ```
 ftv.go ──► Intake ──► Buffer ◄── ViewState ◄── ui.go
@@ -61,16 +61,16 @@ ftv.go ──► Intake ──► Buffer ◄── ViewState ◄── ui.go
 
 ### Sheets — which table is on screen (`sheets.go`)
 
-Every input is a `sheetSet`; a text file or a pipe is a set of one, so there is a single startup path. Each `sheet` owns its `ViewState`, `LoadProgress` and cursor, and `switchSheet` repoints the global `view`. A sheet loads on first visit and is then kept.
+Every input is a `sheetSet`; a text file or a pipe is a set of one, so there is a single startup path. Each `sheet` owns its `ViewState`, which holds its cursor, and its `LoadProgress`, and `switchSheet` repoints the global `view`. A sheet loads on first visit and is then kept.
 
-- Like `ViewState`, `sheets` belongs to the event loop. `refreshWhileLoading` runs beside it, so it reads viewer state only inside queued updates, and repaints only while its own sheet is on screen.
+- Like `ViewState`, `sheets` belongs to the event loop. `refreshWhileLoading` runs beside it, so it touches viewer state only inside queued updates. It tells its sheet's `ViewState` about new rows whether or not that sheet is on screen, and repaints only while it is.
 - A failed load clears the sheet's `view`, so choosing it again retries, and goes back to the sheet the user came from or any other that is loaded. With none, it is fatal. `failSheet` decides this on the event loop, for the starting sheet too.
 - Show a sheet's error with `showNotice`, not `drawFooter`: a load still running repaints the footer every 20 ms, and at 80 columns the three footer texts overlap. A notice has the whole footer until a key or a click.
-- An empty sheet has no column under the cursor, so `drawUI`'s input capture passes only the sheet keys, `?` and `q` when there are no rows.
+- An empty sheet has no column under the cursor, so `keyWorksNow` passes only `?` and `q` there, and the sheet keys are handled before it. It also keeps `f` and `r` working when a filter has left nothing, and says what is missing while the columns asked for are still to come.
 
 ### Buffer — the table (`buffer.go`)
 
-`Buffer` holds `cont [][]string` plus per-column types and freeze counts. **Every method takes the lock it needs**, so the loading goroutine and the tview event loop can both hold one; callers never need to know which operations are concurrency-safe. Keep it that way when adding methods, and never call one locked method from inside another (`sync.RWMutex` is not reentrant — read fields directly instead, as `SortBy` and `filterByColumn` do).
+`Buffer` holds `cont [][]string` plus per-column types and freeze counts. **Every method takes the lock it needs**, so the loading goroutine and the tview event loop can both hold one; callers never need to know which operations are concurrency-safe. Keep it that way when adding methods, and never call one locked method from inside another (`sync.RWMutex` is not reentrant — read fields directly instead, as `SortBy` does). `withRows` lends the rows out under the lock, so what it is given must not call back into the buffer.
 
 `SortBy(col, desc)` is the only sort entry point. It looks up the column's type and orders accordingly, parsing each cell once, so nothing outside switches on type. A text column holding nothing but clock times is ordered by time, because text order puts `160:00:00` before `96:30:00`.
 
@@ -78,16 +78,20 @@ Every input is a `sheetSet`; a text file or a pipe is a set of one, so there is 
 
 `appendRows` takes the lock once for a whole batch and `reserveRows` sizes the row index up front from the source's size; `contAppendSli` remains for single rows. Taking the write lock per row, and letting the index grow by appending, together accounted for most of a large load's cost.
 
-### ViewState — what is on screen (`viewstate.go`)
+### ViewState — what is on screen (`viewstate.go`, `columns.go`)
 
-Owns the visible buffer, the filter set, the search and its match set, width-limited columns, and the cursor column. Every change goes through an intent method (`ApplyFilter`, `ClearFilter`, `Search`, `CycleColType`, `ToggleWrap`, `SortBy`) and each leaves derived state consistent, so the table, the highlighting and the footer cannot disagree.
+Owns the filters, the sort, the search and its matches, which columns are shown and how wide, and the cursor. Every change goes through one of its methods and leaves all of that in step, so the table, the highlighting and the footer cannot disagree. The raw table is handed out only by `BeginLoad`, for a load to fill.
 
-- Filtering **swaps the buffer**: `original` keeps the unfiltered data, and any filter change rebuilds from it by chaining `filterByColumn` over the active filters in column order. `Visible()` is what the table renders.
-- Changing a filter re-runs the search, because match coordinates index the visible buffer.
-- A filter matching nothing is discarded rather than blanking the view.
+- **Every column argument is a screen column**, counted from the left among those shown. File columns appear only as numbers and names for the user (`FileColumn`, `FileColumns`, `SetColumnVisibility`), and callers never convert. A screen column that is not there has no name, no values and no effect, so nothing needs to check first. Inside, everything is keyed by file column.
+- **Rows reach the screen only through `RowsArrived`**, which the refresh calls on every tick, and `EndLoad` after the last. `RowsArrived` costs only the new rows: it filters and searches those, and guesses types again each time the table has doubled. `EndLoad` settles what could not be known sooner: final types, the sort, and a filter that matched nothing.
+- **Derived state is recomputed, never patched.** `refilter` and `searchAgain` start over, and are cheap enough to (about 20 ms and 90 ms on 1.5M rows). Sorting is not (up to a second), which is why rows that arrive under a sort wait at the bottom until `EndLoad`.
+- **A filter holds rows of the table, not copies**, and a sort orders the whole table, shown or not. That is why removing a filter does not undo a sort.
+- A filter matching nothing is discarded rather than blanking the view, except during a load, when the rows it would match may be still to come.
+- `keepPlace` wraps a change the user did not ask for and puts the cursor and the current match back on their rows. After one the user did ask for, `rowsMoved` leaves the cursor where it is on screen and starts the matches from the first.
 - **Reached only from the tview event loop** (key handlers and `QueueUpdateDraw` callbacks), never from the loading goroutine, so it carries no lock of its own.
+- `TestViewState_StaysCorrectThroughAnyMixture` mixes every operation at random with arriving rows and compares with a from-scratch answer. Add a new operation to it.
 
-`drawUI()` deliberately takes **no buffer parameter**. It used to, and that parameter shadowed a package-level `b` for the whole function body, so reassigning it on filter left the top-level footer helpers reading the old buffer. Don't reintroduce a local named `b` in `ui.go`.
+`drawUI()` deliberately takes **no buffer parameter**. It used to, and that parameter went on naming the old rows after a filter replaced them. Ask `view` instead, and don't reintroduce a local named `b` in `ui.go`.
 
 ### ColumnType — interpretation (`coltype.go`)
 
@@ -96,15 +100,15 @@ Owns the visible buffer, the filter set, the search and its match set, width-lim
 - `parseNumeric` and `parseDate` are the single authorities; `isNumericValue`/`parseNumericValueFast`/`isDateValue`/`parseDateValueFast` are thin views on them.
 - `dateFormats` is the one layout table. `parseDate`'s fast-path guard admits separators *or* letters, so month-name layouts stay eligible.
 - Commas must form valid thousands groups (`1,234.56` parses, `1,2,3` does not); underscores are free-form digit separators.
-- Detection samples (≤100 rows: all; otherwise first 50 + middle 25 + last 25), needs 90% agreement, and prefers `detectionOrder` (Date before Number). `t` walks `typeCycle`.
+- Detection samples (≤100 rows: all; otherwise first 50 + middle 25 + last 25), needs 90% agreement, and prefers `detectionOrder` (Date before Number). `t` walks `typeCycle`, and `chooseColType` records the choice so that detection leaves it alone.
 
 Adding a type means adding one registry entry plus its place in `detectionOrder`/`typeCycle`.
 
 ### Matcher — "does this cell match" (`match.go`)
 
-`CompileMatcher(spec, colType)` compiles a `MatchSpec` once; `MatchCell` answers per cell. Both search (`performSearch` in `utils.go`) and filter (`Buffer.filterByColumn`) use it, so case folding and regex semantics are defined in one place. `FilterOptions` is a type alias of `MatchSpec` — a filter *is* a match spec.
+`CompileMatcher(spec, colType)` compiles a `MatchSpec` once; `MatchCell` answers per cell. Both search and filter, in `viewstate.go`, use it, so case folding and regex semantics are defined in one place. `FilterOptions` is a type alias of `MatchSpec` — a filter *is* a match spec.
 
-Comparison operators (`>`, `<`, `>=`, `<=`) use the column type's parser, so date columns compare dates and a cell carrying no value never satisfies a comparison. On a string column they fall back to a text contains. An invalid pattern is an error, not a silent empty result.
+Comparison operators (`>`, `<`, `>=`, `<=`) use the column type's parser, so date columns compare dates and a cell carrying no value never satisfies a comparison. On a string column they fall back to a text contains. An invalid pattern is an error, not a silent empty result: the form stays open and says what is wrong with it.
 
 ### Stats (`stats.go`)
 
@@ -120,11 +124,11 @@ A dialog sizes itself with `panelHeight` and pads with `backdrop()` rather than 
 
 **The table is virtual.** `bufferContent` in `content.go` implements tview's `TableContent`, so cells are built only as they are painted, and it is the single place header styling, zebra striping, match highlighting, filter markers, alignment and truncation are decided. The palette lives in one `var` block at the top of that file.
 
-Column width and alignment come from `ViewState.MeasureColumns`, which samples the header and up to `measureRows` values: a column asks for the width its content needs, numbers and dates align right, and only a column truncated by `maxColumnWidth` takes a share of leftover width. Every column used to get an equal share, so a two-character number sat in a seventeen-character field. **Measurement has to be repeated as rows arrive** — `drawUI` runs as soon as the first batch lands, so measuring only there sizes every column from about ten rows; `refreshWhileLoading` re-measures periodically and once more on completion. There is deliberately no full-table painter: materialising every cell cost roughly 1.7KB per row, so a 48MB file needed about 2GB and a third of a second per repaint, and the UI could not keep up with a load. Nothing needs to repaint after a state change — tview redraws after each event and pulls what it needs.
+Column width and alignment come from `ViewState.Layout`. Widths are measured from the header and up to `measureRows` values, and alignment follows the column's type: a column asks for the width its content needs, numbers and dates align right, and only a column truncated by `maxColumnWidth` takes a share of leftover width. Every column used to get an equal share, so a two-character number sat in a seventeen-character field. **Measurement has to be repeated as rows arrive** — `drawUI` runs as soon as the first batch lands, so measuring only there sizes every column from about ten rows; `RowsArrived` measures until it has a full sample, and `EndLoad` once more. There is deliberately no full-table painter: materialising every cell cost roughly 1.7KB per row, so a 48MB file needed about 2GB and a third of a second per repaint, and the UI could not keep up with a load. Nothing needs to repaint after a state change — tview redraws after each event and pulls what it needs.
 
 While loading, `refreshWhileLoading` repaints only the footer, on a 20 ms ticker, showing a determinate bar when the source size is known and a spinner with a row tally when it is not (a stream or a `.gz`, where no honest percentage exists). `buildLoadingStatus` renders it and `drawFooter` is the one footer renderer — the loading path used to rebuild the footer itself, in a different palette and without the filter strip.
 
-`keepTopInView` resets the scroll offset on each tick until the user moves. tview follows the end of a table that was first painted with rows to spare, which otherwise leaves the cursor on row one and the last rows on screen.
+`placeCursor` puts the table's cursor where the view has it on each tick, and until the user moves it holds both the cursor and the scroll offset at the top. tview follows the end of a table that was first painted with rows to spare, which otherwise leaves the cursor on row one and the last rows on screen.
 
 `init.go` holds what is left at package level: the tview handles, `sheets`, `view`, `args`, `debug`, the three footer strings, and the input state for recognising `gg` (a timestamp, checked on the event loop — the flag it replaced was cleared by a timer goroutine).
 

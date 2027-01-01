@@ -4,7 +4,7 @@ import (
 	"testing"
 )
 
-func TestBuffer_filterByColumn(t *testing.T) {
+func TestViewState_ApplyFilter(t *testing.T) {
 	tests := []struct {
 		name         string
 		data         [][]string
@@ -112,87 +112,40 @@ func TestBuffer_filterByColumn(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			// Create buffer with test data
-			b, err := createNewBufferWithData(tt.data, false)
-			if err != nil {
-				t.Fatalf("Failed to create buffer: %v", err)
+			v := viewOf(t, tt.data...)
+			rows, kept, err := v.ApplyFilter(tt.colIndex, tt.options)
+			if !kept || err != nil {
+				t.Fatalf("the filter was not kept: %v", err)
 			}
-			b.rowFreeze = 1 // Set header row
-			b.detectAllColumnTypes()
-
-			// Apply filter
-			filtered := b.filterByColumn(tt.colIndex, tt.options)
-
-			// Check result
-			if filtered.rowLen != tt.expectedRows {
-				t.Errorf("Expected %d rows (including header), got %d", tt.expectedRows, filtered.rowLen)
+			if total, _ := v.Dims(); total != tt.expectedRows || rows != tt.expectedRows-1 {
+				t.Errorf("%d rows on screen and %d reported, want %d and the header", total, rows, tt.expectedRows-1)
 			}
-
-			// Verify header is preserved
-			if filtered.rowLen > 0 {
-				for col := 0; col < filtered.colLen && col < len(tt.data[0]); col++ {
-					if filtered.cont[0][col] != tt.data[0][col] {
-						t.Errorf("Header not preserved: expected %s, got %s", tt.data[0][col], filtered.cont[0][col])
-					}
+			for col, name := range tt.data[0] {
+				if header, _ := v.Cell(0, col); header != name || v.ColumnName(col) != name {
+					t.Errorf("header of column %d = %q, want %q", col, header, name)
 				}
 			}
-
-			// Verify freeze settings are preserved
-			if filtered.rowFreeze != b.rowFreeze {
-				t.Errorf("rowFreeze not preserved: expected %d, got %d", b.rowFreeze, filtered.rowFreeze)
-			}
-			if filtered.colFreeze != b.colFreeze {
-				t.Errorf("colFreeze not preserved: expected %d, got %d", b.colFreeze, filtered.colFreeze)
+			if rowFreeze, colFreeze := v.Freeze(); rowFreeze != 1 || colFreeze != 1 {
+				t.Errorf("frozen rows and columns = %d, %d", rowFreeze, colFreeze)
 			}
 		})
 	}
 }
 
-func TestBuffer_filterByColumn_EdgeCases(t *testing.T) {
-	t.Run("Filter column out of bounds", func(t *testing.T) {
-		data := [][]string{
-			{"Name", "Status"},
-			{"Alice", "Active"},
-		}
-		b, _ := createNewBufferWithData(data, false)
-		b.rowFreeze = 1
-
-		// Filter by non-existent column
-		filtered := b.filterByColumn(10, FilterOptions{Query: "test", Operator: "contains"})
-
-		// Should return only header
-		if filtered.rowLen != 1 {
-			t.Errorf("Expected 1 row (header only), got %d", filtered.rowLen)
+func TestViewState_ApplyFilter_EdgeCases(t *testing.T) {
+	t.Run("empty table", func(t *testing.T) {
+		v := NewViewState(createNewBuffer())
+		if rows, kept, err := v.ApplyFilter(0, FilterOptions{Query: "test"}); rows != 0 || kept || err != nil {
+			t.Errorf("rows %d, kept %v, %v", rows, kept, err)
 		}
 	})
 
-	t.Run("Filter empty buffer", func(t *testing.T) {
-		b := createNewBuffer()
-		b.rowFreeze = 0
-
-		// Filter empty buffer
-		filtered := b.filterByColumn(0, FilterOptions{Query: "test", Operator: "contains"})
-
-		// Should return empty buffer
-		if filtered.rowLen != 0 {
-			t.Errorf("Expected 0 rows, got %d", filtered.rowLen)
-		}
-	})
-
-	t.Run("Filter buffer with no header", func(t *testing.T) {
-		data := [][]string{
-			{"Alice", "Active"},
-			{"Bob", "Inactive"},
-		}
-		b, _ := createNewBufferWithData(data, false)
-		b.rowFreeze = 0 // No header
-
-		// Filter by column
-		filtered := b.filterByColumn(1, FilterOptions{Query: "Active", Operator: "equals", CaseSensitive: true})
-
-		// Should return 1 row
-		if filtered.rowLen != 1 {
-			t.Errorf("Expected 1 row, got %d", filtered.rowLen)
+	t.Run("no header", func(t *testing.T) {
+		b, _ := createNewBufferWithData([][]string{{"Alice", "Active"}, {"Bob", "Inactive"}}, false)
+		b.setFreeze(0, 0)
+		v := NewViewState(b)
+		if rows, kept, _ := v.ApplyFilter(1, FilterOptions{Query: "Active", Operator: opEquals}); rows != 1 || !kept {
+			t.Errorf("rows %d, kept %v, want the one row", rows, kept)
 		}
 	})
 }

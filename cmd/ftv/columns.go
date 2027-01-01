@@ -14,17 +14,14 @@ func (v *ViewState) ConfigureColumns(show, hide []int) error {
 	if err := checkColumnSelection(show, hide); err != nil {
 		return err
 	}
-	_, count := v.Dims()
-	v.initialColumns = slices.Clone(show)
-	v.hiddenColumns = make(map[int]bool, count)
-	for column := 0; column < count; column++ {
-		v.hiddenColumns[column] = len(show) > 0 && !slices.Contains(show, column+1)
-	}
+	v.requested = slices.Clone(show)
+	v.hidden = map[int]bool{}
 	for _, column := range hide {
-		v.hiddenColumns[column-1] = true
+		v.hidden[column-1] = true
 	}
-	v.knownColumns = count
-	v.columns = nil
+	count := v.fileCols
+	v.fileCols, v.shown = 0, nil
+	v.growColumns(count)
 	return nil
 }
 
@@ -44,9 +41,7 @@ func checkColumnSelection(show, hide []int) error {
 
 // A requested column may arrive in a later streamed row, so check bounds at EOF.
 func validateLoadedColumns(b *Buffer) error {
-	b.mu.RLock()
-	count := b.colLen
-	b.mu.RUnlock()
+	_, count := b.dims()
 	if count == 0 {
 		return nil
 	}
@@ -60,128 +55,151 @@ func validateLoadedColumns(b *Buffer) error {
 	return nil
 }
 
-// VisibleColumns returns original column indices in display order.
-func (v *ViewState) VisibleColumns() []int {
-	_, count := v.Dims()
-	if count == v.knownColumns && v.columns != nil {
-		return v.columns
+// growColumns takes in the columns that a load has added to make count, and
+// reports whether there were any.
+func (v *ViewState) growColumns(count int) bool {
+	if count == v.fileCols {
+		return false
 	}
-	for column := v.knownColumns; column < count; column++ {
-		if len(v.initialColumns) > 0 {
-			v.hiddenColumns[column] = !slices.Contains(v.initialColumns, column+1)
+	for file := v.fileCols; file < count; file++ {
+		if len(v.requested) > 0 && !slices.Contains(v.requested, file+1) {
+			v.hidden[file] = true
+		}
+		if !v.hidden[file] {
+			v.shown = append(v.shown, file)
 		}
 	}
-	v.columns = make([]int, 0, count)
-	for column := 0; column < count; column++ {
-		if !v.hiddenColumns[column] {
-			v.columns = append(v.columns, column)
-		}
-	}
-	v.knownColumns = count
-	return v.columns
+	v.fileCols = count
+	return true
 }
 
-func (v *ViewState) SourceColumn(display int) int {
-	columns := v.VisibleColumns()
-	if display < 0 || display >= len(columns) {
+// FileColumn returns the file column behind a screen column, counting from
+// zero, or -1 when there is none.
+func (v *ViewState) FileColumn(col int) int {
+	if col < 0 || col >= len(v.shown) {
 		return -1
 	}
-	return columns[display]
+	return v.shown[col]
 }
 
-func (v *ViewState) DisplayColumn(source int) int {
-	return slices.Index(v.VisibleColumns(), source)
+// screenColumn returns where a file column is on screen, or -1 when it is not.
+func (v *ViewState) screenColumn(file int) int { return slices.Index(v.shown, file) }
+
+// ColumnName returns the header text for a column, falling back to its number.
+func (v *ViewState) ColumnName(col int) string { return v.fileColumnName(v.FileColumn(col)) }
+
+func (v *ViewState) fileColumnName(file int) string {
+	if file < 0 {
+		return ""
+	}
+	name, header := "Column "+I2S(file+1), v.headerRows()
+	v.table.withRows(func(rows [][]string) {
+		if header > 0 && len(rows) > 0 && file < len(rows[0]) {
+			name = rows[0][file]
+		}
+	})
+	return name
 }
 
-// SetColumnVisibility applies a picker snapshot. Columns loaded later keep their policy.
+// fileColumn describes one column of the file, shown or not.
+type fileColumn struct {
+	name            string
+	shown, filtered bool
+}
+
+// FileColumns describes every column of the file, in order.
+func (v *ViewState) FileColumns() []fileColumn {
+	columns := make([]fileColumn, v.fileCols)
+	for file := range columns {
+		_, filtered := v.filterOn(file)
+		columns[file] = fileColumn{name: v.fileColumnName(file), shown: !v.hidden[file], filtered: filtered}
+	}
+	return columns
+}
+
+// HiddenColumns returns how many columns are not on screen.
+func (v *ViewState) HiddenColumns() int { return v.fileCols - len(v.shown) }
+
+// HideColumn hides one column.
+func (v *ViewState) HideColumn(col int) error {
+	file := v.FileColumn(col)
+	if file < 0 {
+		return nil
+	}
+	shown := make([]bool, v.fileCols)
+	for i := range shown {
+		shown[i] = !v.hidden[i] && i != file
+	}
+	return v.SetColumnVisibility(shown)
+}
+
+// SetColumnVisibility shows and hides file columns, as the picker lists them.
+// Columns loaded since the picker opened keep their policy. The cursor stays on
+// its column, or moves to the next one shown.
 func (v *ViewState) SetColumnVisibility(shown []bool) error {
-	v.VisibleColumns()
-	if len(shown) > v.knownColumns {
+	if len(shown) > v.fileCols {
 		return errors.New("column selection exceeds the input width")
 	}
-	remaining := 0
-	for column := 0; column < v.knownColumns; column++ {
-		visible := !v.hiddenColumns[column]
-		if column < len(shown) {
-			visible = shown[column]
-		}
-		if visible {
-			remaining++
+	var columns []int
+	for file := 0; file < v.fileCols; file++ {
+		if file < len(shown) && shown[file] || file >= len(shown) && !v.hidden[file] {
+			columns = append(columns, file)
 		}
 	}
-	if remaining == 0 {
+	if len(columns) == 0 {
 		return errors.New("at least one column must remain visible")
 	}
-	for column, visible := range shown {
-		v.hiddenColumns[column] = !visible
+
+	cursor := v.FileColumn(v.cursorCol)
+	v.shown = columns
+	for file, visible := range shown {
+		v.hidden[file] = !visible
 	}
-	v.columns = nil
-	if v.Searching() {
-		v.runSearch()
-	}
+	v.cursorCol, _ = slices.BinarySearch(v.shown, cursor)
+	v.clampCursor()
+	v.current = v.matchAt(0)
 	return nil
 }
 
-func applyColumnVisibility(shown []bool) bool {
-	row, display := bufferTable.GetSelection()
-	source := view.SourceColumn(display)
-	if err := view.SetColumnVisibility(shown); err != nil {
+func hideSelectedColumn() {
+	_, column := bufferTable.GetSelection()
+	columnsChanged(view.HideColumn(column))
+}
+
+// columnsChanged repaints after a change of columns, or says why there was
+// none. It reports whether it went through.
+func columnsChanged(err error) bool {
+	if err != nil {
 		drawFooter(fileNameStr, err.Error(), cursorPosStr)
 		return false
 	}
-	next := view.DisplayColumn(source)
-	if next < 0 {
-		next = len(view.VisibleColumns()) - 1
-		for index, column := range view.VisibleColumns() {
-			if column > source {
-				next = index
-				break
-			}
-		}
-	}
-	bufferTable.Select(row, next)
-	view.SetCursorColumn(view.SourceColumn(next))
+	bufferTable.Select(view.Cursor())
 	fileNameStr = buildFileInfoStr()
-	cursorPosStr = buildCursorPosStr(row, next)
 	drawFooter(fileNameStr, "Column visibility updated", cursorPosStr)
 	return true
 }
 
-func hideSelectedColumn() {
-	_, count := view.Dims()
-	shown := make([]bool, count)
-	for _, column := range view.VisibleColumns() {
-		shown[column] = true
-	}
-	_, display := bufferTable.GetSelection()
-	if source := view.SourceColumn(display); source >= 0 {
-		shown[source] = false
-		applyColumnVisibility(shown)
-	}
-}
-
 func showColumnPicker() {
-	_, count := view.Dims()
+	columns := view.FileColumns()
 	list := tview.NewList().ShowSecondaryText(false)
-	shown := make([]bool, count)
-	label := func(column int) string {
+	shown := make([]bool, len(columns))
+	label := func(file int) string {
 		mark := "☐"
-		if shown[column] {
+		if shown[file] {
 			mark = "☑"
 		}
-		text := fmt.Sprintf("%s %d %s", mark, column+1, view.ColumnName(column))
-		if _, filtered := view.FilterAt(column); filtered {
+		text := fmt.Sprintf("%s %d %s", mark, file+1, columns[file].name)
+		if columns[file].filtered {
 			text += " (filtered)"
 		}
 		return escapeMarkup(text)
 	}
-	view.VisibleColumns()
-	for column := 0; column < count; column++ {
-		shown[column] = !view.hiddenColumns[column]
-		list.AddItem(label(column), "", 0, nil)
+	for file, column := range columns {
+		shown[file] = column.shown
+		list.AddItem(label(file), "", 0, nil)
 	}
-	_, display := bufferTable.GetSelection()
-	list.SetCurrentItem(max(view.SourceColumn(display), 0))
+	_, column := bufferTable.GetSelection()
+	list.SetCurrentItem(max(view.FileColumn(column), 0))
 	closePicker := func() {
 		UI.RemovePage("columnPicker")
 		app.SetFocus(bufferTable)
@@ -199,7 +217,7 @@ func showColumnPicker() {
 			closePicker()
 			return nil
 		case tcell.KeyEnter:
-			if applyColumnVisibility(shown) {
+			if columnsChanged(view.SetColumnVisibility(shown)) {
 				closePicker()
 			} else {
 				list.SetTitle(" Keep at least one column visible ")
@@ -214,7 +232,7 @@ func showColumnPicker() {
 				toggle(list.GetCurrentItem())
 				return nil
 			case 'j':
-				list.SetCurrentItem(min(list.GetCurrentItem()+1, count-1))
+				list.SetCurrentItem(min(list.GetCurrentItem()+1, len(columns)-1))
 				return nil
 			case 'k':
 				list.SetCurrentItem(max(list.GetCurrentItem()-1, 0))

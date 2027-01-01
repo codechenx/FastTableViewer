@@ -23,10 +23,12 @@ type sheet struct {
 	view     *ViewState // nil until visited, and again after a failed load
 	progress *LoadProgress
 
-	// Where the cursor and the scroll were when the sheet was last left.
-	row, col             int
+	// Where the scroll was when the sheet was last left, and whether the user
+	// had moved.
 	rowOffset, colOffset int
 	moved                bool
+
+	filtersRemoved int // how many matched nothing once every row was in
 
 	from int // the sheet to go back to if this one fails to load
 }
@@ -132,6 +134,10 @@ func (s *sheet) status() string {
 	switch {
 	case !complete:
 		return buildLoadingStatus(rows, loaded, total, 0)
+	case s.filtersRemoved == 1:
+		return "No rows match, so the filter was removed"
+	case s.filtersRemoved > 1:
+		return "No rows match, so " + I2S(s.filtersRemoved) + " filters were removed"
 	case rows == 0:
 		return emptySheetStatus
 	}
@@ -152,14 +158,13 @@ func switchSheet(index int) {
 			return
 		}
 		next.from = sheets.current
-		next.row, next.col, next.rowOffset, next.colOffset, next.moved = 0, 0, 0, 0, false
-		b, done := next.view.Original(), make(chan error, 1)
+		next.rowOffset, next.colOffset, next.moved, next.filtersRemoved = 0, 0, false, 0
+		b, done := next.view.BeginLoad(), make(chan error, 1)
 		go func() { done <- intake.Into(b) }()
 		go refreshWhileLoading(app, next, done, nil)
 	}
 
 	left := sheets.active()
-	left.row, left.col = bufferTable.GetSelection()
 	left.rowOffset, left.colOffset = bufferTable.GetOffset()
 	left.moved = userMovedCursor
 	showSheet(index)
@@ -171,13 +176,14 @@ func showSheet(index int) {
 	s := sheets.active()
 	view = s.view
 
-	view.MeasureColumns()
 	bufferTable.SetFixed(view.Freeze())
 	fileNameStr = buildFileInfoStr()
 	statusMessage = s.status()
-	bufferTable.Select(s.row, s.col) // repaints the footer
+	s.filtersRemoved = 0              // said once
+	bufferTable.Select(view.Cursor()) // repaints the footer
 	bufferTable.SetOffset(s.rowOffset, s.colOffset)
 	userMovedCursor = s.moved
+	placeCursor()
 }
 
 // failSheet drops a sheet whose load failed, so that choosing it again starts
