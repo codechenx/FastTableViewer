@@ -2636,8 +2636,8 @@ func TestIntake_ReportsWhyItCannotRead(t *testing.T) {
 // many columns was said to lack some.
 func TestIntake_StrictNamesTheRowAndWhatIsWrong(t *testing.T) {
 	for _, tc := range []struct{ text, want string }{
-		{"a,b\n1,2\n3\n", "Row 3 has a different number of columns: 1, not 2"},
-		{"a,b\n1,2,3\n", "Row 2 has a different number of columns: 3, not 2"},
+		{"a,b\n1,2\n3\n", "row 3 has a different number of columns: 1, not 2"},
+		{"a,b\n1,2,3\n", "row 2 has a different number of columns: 3, not 2"},
 	} {
 		for _, freeze := range []int{0, 1} {
 			b := createNewBuffer()

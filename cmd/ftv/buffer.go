@@ -105,7 +105,7 @@ func (b *Buffer) appendRowUnsafe(s []string, strict bool) error {
 
 	// Strict mode: enforce column count
 	if strict && len(s) != b.colLen {
-		return fmt.Errorf("Row %d has a different number of columns: %d, not %d", b.rowLen+1, len(s), b.colLen)
+		return fmt.Errorf("row %d has a different number of columns: %d, not %d", b.rowLen+1, len(s), b.colLen)
 	}
 
 	if len(s) > b.colLen {
