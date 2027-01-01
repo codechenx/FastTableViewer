@@ -14,14 +14,8 @@ import (
 // errNoInput means neither a file argument nor piped input was supplied.
 var errNoInput = errors.New("no input")
 
-const (
-	// progressRefreshInterval is how often the loading readout is repainted.
-	progressRefreshInterval = 20 * time.Millisecond
-
-	// measureEveryTicks is how many refresh ticks pass between re-measuring
-	// the columns while rows stream in.
-	measureEveryTicks = 25
-)
+// progressRefreshInterval is how often the loading readout is repainted.
+const progressRefreshInterval = 20 * time.Millisecond
 
 func main() {
 	initView()
@@ -128,14 +122,12 @@ func applyFreezeMode(b *Buffer, mode int) {
 		rows, cols = 0, 1
 	}
 
-	b.mu.Lock()
-	b.rowFreeze, b.colFreeze = rows, cols
-	b.mu.Unlock()
+	b.setFreeze(rows, cols)
 }
 
 // loadAndShow loads everything, reporting progress to the console, then draws.
 func loadAndShow(s *sheet, intake Intake, piped bool) {
-	buf := s.view.Original()
+	buf := s.view.BeginLoad()
 	console := newProgressTracker(intake.Source.Size, true)
 	intake.OnProgress = func(rows int, loaded, total int64) {
 		s.progress.Set(rows, loaded, total)
@@ -151,6 +143,7 @@ func loadAndShow(s *sheet, intake Intake, piped bool) {
 	if exitIfEmpty(buf, piped) {
 		return
 	}
+	s.view.EndLoad()
 	fatalError(drawUI())
 	runApp()
 }
@@ -158,7 +151,7 @@ func loadAndShow(s *sheet, intake Intake, piped bool) {
 // loadProgressively draws as soon as the first rows land and refreshes while
 // the rest arrive.
 func loadProgressively(s *sheet, intake Intake, piped bool) {
-	buf := s.view.Original()
+	buf := s.view.BeginLoad()
 	userMovedCursor = false
 
 	ready := make(chan struct{}, 1)
@@ -182,6 +175,7 @@ func loadProgressively(s *sheet, intake Intake, piped bool) {
 		if exitIfEmpty(buf, piped) {
 			return
 		}
+		s.view.EndLoad()
 		fatalError(drawUI())
 		runApp()
 		return
@@ -219,6 +213,7 @@ func refreshWhileLoading(app *tview.Application, s *sheet, done <-chan error, lo
 				if loaded != nil {
 					loaded()
 				}
+				s.filtersRemoved = s.view.EndLoad()
 				if sheets.active() == s {
 					showLoaded(s)
 				}
@@ -228,6 +223,7 @@ func refreshWhileLoading(app *tview.Application, s *sheet, done <-chan error, lo
 		case <-ticker.C:
 			tick++
 			app.QueueUpdateDraw(func() {
+				s.view.RowsArrived()
 				if sheets.active() == s {
 					showLoading(s, tick)
 				}
@@ -238,51 +234,44 @@ func refreshWhileLoading(app *tview.Application, s *sheet, done <-chan error, lo
 
 // showLoading repaints the readout while rows arrive.
 func showLoading(s *sheet, tick int) {
-	// Widen columns to fit as longer values arrive, rather than leaving them
-	// at whatever the first batch happened to need. A sheet comes on screen
-	// before it has any rows, so measure as soon as it does.
-	if tick%measureEveryTicks == 0 || len(view.layouts) == 0 {
-		view.MeasureColumns()
-		fileNameStr = buildFileInfoStr()
-	}
-	keepTopInView()
+	placeCursor()
+	fileNameStr = buildFileInfoStr()
+	cursorPosStr = buildCursorPosStr(view.Cursor())
 
 	rows, loaded, total, _ := s.progress.Snapshot()
 	updateFooterWithStatus(buildLoadingStatus(rows, loaded, total, tick))
 }
 
-// keepTopInView holds the cursor and the scroll at the first row until the user
-// moves. Setting the offset matters even when it is already zero: a table first
-// painted with rows to spare otherwise follows its end as more arrive.
-func keepTopInView() {
-	if userMovedCursor {
-		return
+// placeCursor puts the table's cursor where the view has it, since taking in
+// rows can move the one it was on. Until the user moves, the cursor and the
+// scroll are held at the first row instead. Setting the offset matters even
+// when it is already zero: a table first painted with rows to spare otherwise
+// follows its end as more arrive.
+func placeCursor() {
+	row, col := bufferTable.GetSelection()
+	if !userMovedCursor {
+		view.SetCursor(0, col)
+		_, colOffset := bufferTable.GetOffset()
+		defer bufferTable.SetOffset(0, colOffset)
 	}
-	if row, col := bufferTable.GetSelection(); row != 0 {
-		bufferTable.Select(0, col)
+	if toRow, toCol := view.Cursor(); toRow != row || toCol != col {
+		bufferTable.Select(toRow, toCol)
 	}
-	_, colOffset := bufferTable.GetOffset()
-	bufferTable.SetOffset(0, colOffset)
 }
 
-// showLoaded repaints once every row is in. Column widths and types are only
-// knowable now, and the table was measured as soon as the first batch landed.
+// showLoaded repaints once every row is in.
 func showLoaded(s *sheet) {
-	keepTopInView()
-	view.MeasureColumns()
+	placeCursor()
 	fileNameStr = buildFileInfoStr()
-
-	row, col := bufferTable.GetSelection()
-	view.SetCursorColumn(view.SourceColumn(col))
-	cursorPosStr = buildCursorPosStr(row, col)
+	cursorPosStr = buildCursorPosStr(view.Cursor())
 	updateFooterWithStatus(s.status())
+	s.filtersRemoved = 0 // said once
 }
 
 // exitIfEmpty reports whether there is nothing to show, having said so.
 func exitIfEmpty(b *Buffer, piped bool) bool {
-	b.mu.RLock()
-	rowLen, rowFreeze := b.rowLen, b.rowFreeze
-	b.mu.RUnlock()
+	rowLen, _ := b.dims()
+	rowFreeze, _ := b.freeze()
 
 	if rowLen > 0 && rowLen-rowFreeze > 0 {
 		return false

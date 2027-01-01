@@ -34,12 +34,6 @@ type bufferContent struct {
 	tview.TableContentReadOnly
 }
 
-type cellField struct {
-	Column int
-	Name   string
-	Value  string
-}
-
 // GetRowCount returns the number of rows currently in the buffer, which grows
 // while a load is in flight.
 func (bufferContent) GetRowCount() int {
@@ -47,30 +41,20 @@ func (bufferContent) GetRowCount() int {
 	return rows
 }
 
-// GetColumnCount returns the buffer's column count.
+// GetColumnCount returns how many columns are shown.
 func (bufferContent) GetColumnCount() int {
-	return len(view.VisibleColumns())
+	_, cols := view.Dims()
+	return cols
 }
 
 // GetCell builds the cell at one position, styled for the header, the frozen
 // column, any filter on the column and the current search match.
 func (bufferContent) GetCell(row, column int) *tview.TableCell {
-	displayColumn := column
-	column = view.SourceColumn(column)
-	b := view.Visible()
-
-	b.mu.RLock()
-	if row < 0 || row >= b.rowLen || column < 0 || column >= b.colLen {
-		b.mu.RUnlock()
+	cellText, ok := view.Cell(row, column)
+	if !ok {
 		return tview.NewTableCell("")
 	}
-	cellText := ""
-	if column < len(b.cont[row]) {
-		cellText = b.cont[row][column]
-	}
-	rowFreeze, colFreeze := b.rowFreeze, b.colFreeze
-	b.mu.RUnlock()
-	field := cellField{Column: column, Name: view.ColumnName(column), Value: cellText}
+	rowFreeze, colFreeze := view.Freeze()
 
 	// A row is one line tall, and only a workbook cell can hold a line break.
 	cellText = strings.ReplaceAll(cellText, "\n", " ")
@@ -87,7 +71,7 @@ func (bufferContent) GetCell(row, column int) *tview.TableCell {
 
 	// Check if this is a header row/column (frozen area)
 	isHeaderRow := row < rowFreeze && args.Header != -1 && args.Header != 2
-	isHeaderCol := displayColumn < colFreeze
+	isHeaderCol := column < colFreeze
 
 	// Modern header styling with rich visual design
 	switch {
@@ -140,7 +124,6 @@ func (bufferContent) GetCell(row, column int) *tview.TableCell {
 	cellText = " " + truncateText(cellText, width) + " "
 
 	return tview.NewTableCell(escapeMarkup(cellText)).
-		SetReference(field).
 		SetTextColor(color).
 		SetBackgroundColor(backgroundColor).
 		SetAttributes(attributes).

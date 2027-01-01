@@ -1,7 +1,10 @@
 package main
 
 import (
+	"errors"
+	"fmt"
 	"regexp"
+	"regexp/syntax"
 	"strings"
 )
 
@@ -103,7 +106,7 @@ func CompileMatcher(spec MatchSpec, colType ColumnType) (Matcher, error) {
 		}
 		re, err := regexp.Compile(pattern)
 		if err != nil {
-			return Matcher{}, err
+			return Matcher{}, describePatternError(err)
 		}
 		return Matcher{test: re.MatchString}, nil
 	}
@@ -128,6 +131,16 @@ func CompileMatcher(spec MatchSpec, colType ColumnType) (Matcher, error) {
 	default: // opContains, and comparisons on an unordered column
 		return Matcher{test: func(cell string) bool { return strings.Contains(fold(cell), query) }}, nil
 	}
+}
+
+// describePatternError says what is wrong with a pattern in the user's terms,
+// without the "(?i)" that was put in front of it.
+func describePatternError(err error) error {
+	var problem *syntax.Error
+	if !errors.As(err, &problem) {
+		return err
+	}
+	return fmt.Errorf("%s in %s", problem.Code, strings.TrimPrefix(problem.Expr, "(?i)"))
 }
 
 // MatchCell reports whether cell satisfies the compiled spec. A zero Matcher

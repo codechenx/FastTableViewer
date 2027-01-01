@@ -245,39 +245,6 @@ func truncateText(text string, maxWidth int) string {
 	return string(runes[:maxWidth-3]) + "..."
 }
 
-// performSearch returns every cell in b matching spec. The matcher is compiled
-// once for the whole scan; an unusable pattern yields no results.
-func performSearch(b *Buffer, spec MatchSpec) []SearchResult {
-	results := []SearchResult{}
-
-	matcher, err := CompileMatcher(spec, colTypeStr)
-	if err != nil {
-		return results
-	}
-
-	b.mu.RLock()
-	defer b.mu.RUnlock()
-
-	// A sheet with one stray value far to the right is nearly all missing cells,
-	// so settle once whether those match.
-	matchesBlank := matcher.MatchCell("")
-
-	// Scan column by column (same column first, then next column).
-	for c := 0; c < b.colLen; c++ {
-		for r := 0; r < b.rowLen; r++ {
-			matched := matchesBlank
-			if c < len(b.cont[r]) {
-				matched = matcher.MatchCell(b.cont[r][c])
-			}
-			if matched {
-				results = append(results, SearchResult{Row: r, Col: c})
-			}
-		}
-	}
-
-	return results
-}
-
 // formatCount renders a count with thousands separators, so a row tally stays
 // legible as it grows.
 func formatCount(n int) string {

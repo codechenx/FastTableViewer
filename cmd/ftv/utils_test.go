@@ -154,7 +154,7 @@ func TestViewState_ColumnWidth_Unlimited(t *testing.T) {
 }
 
 func TestViewState_ToggleWrap(t *testing.T) {
-	v := NewViewState(createNewBuffer())
+	v := viewOf(t, []string{"name"})
 
 	width, limited := v.ToggleWrap(0)
 	if !limited {
@@ -175,7 +175,7 @@ func TestViewState_ToggleWrap(t *testing.T) {
 	}
 }
 
-func TestViewState_MeasureColumns(t *testing.T) {
+func TestViewState_Layout(t *testing.T) {
 	b := createNewBuffer()
 	b.rowFreeze = 1
 	_ = b.contAppendSli([]string{"name", "note", "age"}, false)
@@ -184,7 +184,6 @@ func TestViewState_MeasureColumns(t *testing.T) {
 	b.detectAllColumnTypes()
 
 	v := NewViewState(b)
-	v.MeasureColumns()
 
 	short := v.Layout(0)
 	if short.width != len("Alice") {
