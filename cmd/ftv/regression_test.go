@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/gdamore/tcell/v2"
 	"github.com/rivo/tview"
@@ -305,7 +306,7 @@ func TestMatcher_MissingValuesFailComparisons(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, cell := range []string{"", "NA", "N/A", "NaN", "null", "banana"} {
+	for _, cell := range []string{"", "NA", "N/A", "NaN", "null", "nan", "NULL", " ", "banana"} {
 		if m.MatchCell(cell) {
 			t.Errorf("MatchCell(%q) = true for a < comparison, want false", cell)
 		}
@@ -816,9 +817,7 @@ func TestFileDataCannotSetTerminalHyperlinks(t *testing.T) {
 					foot.say("%s", payload)
 					_, primitive = UI.GetFrontPage()
 				case "stats":
-					s := &DiscreteStats{}
-					s.summary([]string{payload})
-					showStatsDialog(s, payload, colTypeStr)
+					showStatsDialog(summarise([]string{payload}, colTypeStr), payload, colTypeStr)
 					primitive = UI
 				}
 				screen := tcell.NewSimulationScreen("UTF-8")
@@ -2327,6 +2326,95 @@ func TestHelp_DescribesOnlyFiltersThatExist(t *testing.T) {
 	for _, word := range []string{"OR:", "AND:", "ROR:"} {
 		if strings.Contains(getHelpContent(), word) {
 			t.Errorf("the help describes %s", word)
+		}
+	}
+}
+
+// ============================================================
+// Column statistics
+// ============================================================
+
+// statsOf opens the statistics of a column and returns what the panel lists.
+func statsOf(t *testing.T, col int, rows ...[]string) map[string]string {
+	t.Helper()
+	v := startTable(t, rows...)
+	v.on(func() { bufferTable.Select(0, col) })
+	v.press('i')
+	listed := map[string]string{}
+	v.on(func() {
+		table := app.GetFocus().(*tview.Table)
+		for r := range table.GetRowCount() {
+			listed[table.GetCell(r, 0).Text] = table.GetCell(r, 1).Text
+		}
+	})
+	return listed
+}
+
+func checkStats(t *testing.T, got map[string]string, want ...string) {
+	t.Helper()
+	for i := 0; i < len(want); i += 2 {
+		if got[want[i]] != want[i+1] {
+			t.Errorf("%s is %q, want %q", want[i], got[want[i]], want[i+1])
+		}
+	}
+}
+
+// The statistics had their own idea of a number, and counted as missing what
+// detection and sorting read.
+func TestStats_ReadNumbersAsSortingDoes(t *testing.T) {
+	got := statsOf(t, 0, []string{"n"}, []string{"1,234"}, []string{" 5"}, []string{"1_000"}, []string{"7"})
+	checkStats(t, got, "Valid numbers", "4", "Missing/Invalid", "0", "Sum", "2246", "Max", "1234")
+}
+
+// A short row of a text file is padded with NaN, which passed for a number and
+// turned every figure of the column into NaN. So did a nan in the file.
+func TestStats_MissingNumbersStayOut(t *testing.T) {
+	for _, missing := range []string{"NaN", "nan", "NULL", "n/a", "Na", " ", ""} {
+		got := statsOf(t, 0, []string{"n"}, []string{"1"}, []string{missing}, []string{"3"})
+		t.Run(missing, func(t *testing.T) {
+			checkStats(t, got, "Valid numbers", "2", "Missing/Invalid", "1", "Mean", "2", "Sum", "4", "Max", "3")
+		})
+	}
+}
+
+// Statistics of text counted only blanks as missing.
+func TestStats_OneListOfMissingValues(t *testing.T) {
+	got := statsOf(t, 0, []string{"s"}, []string{"x"}, []string{"NA"}, []string{"NA"}, []string{"null"}, []string{""}, []string{" na "}, []string{"x"}, []string{"y"})
+	checkStats(t, got, "Total values", "8", "Empty/Missing", "5", "NA", "2 (25%)")
+}
+
+// A column of numbers with enough NULLs in it was taken for text.
+func TestDetection_MissingValuesInAnyCapitals(t *testing.T) {
+	v := viewOf(t, []string{"n"}, []string{"1"}, []string{"NULL"}, []string{"nan"}, []string{"n/a"}, []string{"Null"}, []string{"2"})
+	if got := v.ColType(0); got != colTypeFloat {
+		t.Errorf("the column is %s, want Num", type2name(got))
+	}
+}
+
+// Nothing is above or below NaN, so one of them left the rows around it unsorted.
+func TestSort_NaNInAnyCapitalsLeavesTheNumbersInOrder(t *testing.T) {
+	v := startTable(t, []string{"n"}, []string{"3"}, []string{"nan"}, []string{"1"}, []string{"NAN"}, []string{"2"})
+	for key, want := range map[rune][]string{'s': {"1", "2", "3"}, 'S': {"3", "2", "1"}} {
+		v.press(key)
+		numbers := slices.DeleteFunc(v.column(0), isMissing)
+		if !reflect.DeepEqual(numbers, want) {
+			t.Errorf("%c leaves the numbers as %v, want %v", key, numbers, want)
+		}
+	}
+}
+
+// Quartiles of a single number came out as NaN.
+func TestStats_OneNumberIsItsOwnQuartile(t *testing.T) {
+	got := statsOf(t, 0, []string{"n"}, []string{"42"})
+	checkStats(t, got, "Q1 (25%)", "42", "Q2 (50%)", "42", "Q3 (75%)", "42", "IQR", "0")
+}
+
+// A long value was cut at a byte, which could be the middle of a character.
+func TestStats_LongValuesAreCutBetweenCharacters(t *testing.T) {
+	long := strings.Repeat("長い値", 20)
+	for label := range statsOf(t, 0, []string{"s"}, []string{long}, []string{"x"}) {
+		if !utf8.ValidString(label) {
+			t.Errorf("the panel lists %q", label)
 		}
 	}
 }

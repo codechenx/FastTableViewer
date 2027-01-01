@@ -10,92 +10,81 @@ import (
 	"github.com/montanaflynn/stats"
 )
 
-type statsSummary interface {
-	summary(a []string)
-	getSummaryData() [][]string
-	getSummaryStr(a []string) string
-	getPlot() string
+const (
+	// maxListedValues and maxPlottedValues bound the frequencies shown, and
+	// maxListedLength the length of a value among them.
+	maxListedValues  = 50
+	maxPlottedValues = 15
+	maxListedLength  = 40
+)
+
+// columnSummary is what there is to say about a column.
+type columnSummary struct {
+	table [][]string // rows of a label and a figure
+	plot  string
 }
 
-type DiscreteStats struct {
-	data        []string
-	summaryData [][]string
-	count       int
-	unique      int
-	missing     int
-	counter     map[string]int
+// summarise describes the values of a column. Numbers get figures and a
+// histogram, everything else the frequency of each value.
+func summarise(values []string, t ColumnType) columnSummary {
+	if t == colTypeFloat {
+		return summariseNumbers(values)
+	}
+	return summariseFrequencies(values)
 }
 
-type ContinuousStats struct {
-	data        []float64
-	summaryData [][]string
-	count       int
-	min         float64
-	max         float64
-	mean        float64
-	median      float64
-	sd          float64
-	variance    float64
-	sum         float64
-	q1          float64
-	q2          float64
-	q3          float64
-	iqr         float64
-	mode        float64
-	modeCount   int
-	missing     int
-}
-
-func (s *ContinuousStats) summary(a []string) {
-	originalCount := len(a)
-	data := stats.LoadRawData(a)
-	s.data = data
-	s.count = len(data)
-	s.missing = originalCount - s.count
-
-	if s.count == 0 {
-		s.summaryData = [][]string{{"Total values", I2S(originalCount)}, {"Missing/Invalid", I2S(s.missing)}, {"No numeric data", ""}}
-		return
+// summariseNumbers reads the values as sorting does, so the two agree on what
+// is a number. The rest are counted and left out.
+func summariseNumbers(values []string) columnSummary {
+	numbers := make(stats.Float64Data, 0, len(values))
+	for _, value := range values {
+		if n, ok := parseNumeric(value); ok {
+			numbers = append(numbers, n)
+		}
 	}
 
-	s.min, _ = stats.Min(data)
-	s.max, _ = stats.Max(data)
-	s.mean, _ = stats.Mean(data)
-	s.median, _ = stats.Median(data)
-	s.sd, _ = stats.StandardDeviation(data)
-	s.variance, _ = stats.Variance(data)
-	s.sum, _ = stats.Sum(data)
-
-	q, _ := stats.Quartile(data)
-	s.q1, s.q2, s.q3 = q.Q1, q.Q2, q.Q3
-	s.iqr = s.q3 - s.q1
-
-	// Calculate mode
-	s.mode, s.modeCount = calculateMode(data)
-
-	summaryArray := [][]string{
-		{"Total values", I2S(originalCount)},
-		{"Valid numbers", I2S(s.count)},
-		{"Missing/Invalid", I2S(s.missing)},
-		{"", ""},
-		{"Min", formatStat(s.min)},
-		{"Max", formatStat(s.max)},
-		{"Range", formatStat(s.max - s.min)},
-		{"Sum", formatStat(s.sum)},
-		{"", ""},
-		{"Mean", formatStat(s.mean)},
-		{"Median", formatStat(s.median)},
-		{"Mode", describeMode(s.mode, s.modeCount)},
-		{"", ""},
-		{"Std Dev", formatStat(s.sd)},
-		{"Variance", formatStat(s.variance)},
-		{"", ""},
-		{"Q1 (25%)", formatStat(s.q1)},
-		{"Q2 (50%)", formatStat(s.q2)},
-		{"Q3 (75%)", formatStat(s.q3)},
-		{"IQR", formatStat(s.iqr)},
+	table := [][]string{
+		{"Total values", I2S(len(values))},
+		{"Valid numbers", I2S(len(numbers))},
+		{"Missing/Invalid", I2S(len(values) - len(numbers))},
 	}
-	s.summaryData = summaryArray
+	if len(numbers) == 0 {
+		return columnSummary{append(table, []string{"No numeric data", ""}), "No data to plot"}
+	}
+
+	// These fail only for want of numbers.
+	low, _ := numbers.Min()
+	high, _ := numbers.Max()
+	sum, _ := numbers.Sum()
+	mean, _ := numbers.Mean()
+	median, _ := numbers.Median()
+	deviation, _ := numbers.StandardDeviation()
+	variance, _ := numbers.Variance()
+	quartiles := stats.Quartiles{Q1: low, Q2: low, Q3: low}
+	if len(numbers) > 1 { // one number has no halves to take the median of
+		quartiles, _ = numbers.Quartiles()
+	}
+
+	table = append(table, [][]string{
+		{"", ""},
+		{"Min", formatStat(low)},
+		{"Max", formatStat(high)},
+		{"Range", formatStat(high - low)},
+		{"Sum", formatStat(sum)},
+		{"", ""},
+		{"Mean", formatStat(mean)},
+		{"Median", formatStat(median)},
+		{"Mode", describeMode(calculateMode(numbers))},
+		{"", ""},
+		{"Std Dev", formatStat(deviation)},
+		{"Variance", formatStat(variance)},
+		{"", ""},
+		{"Q1 (25%)", formatStat(quartiles.Q1)},
+		{"Q2 (50%)", formatStat(quartiles.Q2)},
+		{"Q3 (75%)", formatStat(quartiles.Q3)},
+		{"IQR", formatStat(quartiles.Q3 - quartiles.Q1)},
+	}...)
+	return columnSummary{table, histogram(numbers, low, high)}
 }
 
 // calculateMode returns the most frequent value and how often it occurs. Ties
@@ -121,78 +110,37 @@ func calculateMode(data []float64) (float64, int) {
 	return mode, maxCount
 }
 
-func (s *ContinuousStats) getSummaryData() [][]string {
-	return s.summaryData
-}
-
-func (s *ContinuousStats) getSummaryStr(a []string) string {
-	result := ""
-	s.summary(a)
-	summaryArray := s.getSummaryData()
-
-	for _, i := range summaryArray {
-		var n, v string
-		n, v = i[0], i[1]
-		result = result + "#" + n + " : " + v + "\n"
+// histogram counts the numbers in equal steps from low to high.
+func histogram(numbers []float64, low, high float64) string {
+	bins := make([]int, 20)
+	if len(numbers) < 100 {
+		bins = bins[:10]
+	}
+	if len(numbers) < 20 {
+		bins = bins[:5]
 	}
 
-	return result
-}
-
-// getPlot generates a histogram visualization for continuous data
-func (s *ContinuousStats) getPlot() string {
-	if len(s.data) == 0 {
-		return "No data to plot"
-	}
-
-	// Create histogram bins
-	numBins := 20
-	if len(s.data) < 100 {
-		numBins = 10
-	}
-	if len(s.data) < 20 {
-		numBins = 5
-	}
-
-	// Calculate bin width
-	binWidth := (s.max - s.min) / float64(numBins)
-	if binWidth == 0 {
+	step := (high - low) / float64(len(bins))
+	switch {
+	case high == low:
 		return "All values are identical"
+	case math.IsInf(step, 0) || math.IsNaN(step):
+		return "The range is too wide to plot"
+	}
+	for _, n := range numbers {
+		bins[min(int((n-low)/step), len(bins)-1)]++
 	}
 
-	// Initialize bins
-	bins := make([]float64, numBins)
-
-	// Count values in each bin
-	for _, v := range s.data {
-		binIndex := int((v - s.min) / binWidth)
-		if binIndex >= numBins {
-			binIndex = numBins - 1
-		}
-		if binIndex < 0 {
-			binIndex = 0
-		}
-		bins[binIndex]++
-	}
-
-	// Label each bin by the range it covers, so the axis is readable rather
-	// than implied.
+	// Label each bin by where it starts, so the axis is readable rather than
+	// implied.
 	decimals := 0
-	if binWidth < 1 {
+	if step < 1 {
 		decimals = 2
 	}
-
-	rows := make([]barRow, 0, numBins)
-	total := float64(len(s.data))
+	rows := make([]barRow, 0, len(bins))
 	for i, count := range bins {
-		low := s.min + float64(i)*binWidth
-		rows = append(rows, barRow{
-			label: strconv.FormatFloat(low, 'f', decimals, 64),
-			value: count,
-			note:  fmt.Sprintf("%d (%.0f%%)", int(count), count/total*100),
-		})
+		rows = append(rows, newBarRow(strconv.FormatFloat(low+float64(i)*step, 'f', decimals, 64), count, len(numbers)))
 	}
-
 	return barChart(rows, chartBarWidth)
 }
 
@@ -203,11 +151,14 @@ type kv struct {
 }
 
 // ranked returns the distinct values ordered by descending frequency, ties
-// broken by value so repeated runs agree. The three places that needed this
-// each built and sorted their own copy, and map order left ties unstable.
-func (s *DiscreteStats) ranked() []kv {
-	out := make([]kv, 0, len(s.counter))
-	for k, v := range s.counter {
+// broken by value so repeated runs agree.
+func ranked(values []string) []kv {
+	counts := make(map[string]int)
+	for _, value := range values {
+		counts[value]++
+	}
+	out := make([]kv, 0, len(counts))
+	for k, v := range counts {
 		out = append(out, kv{k, v})
 	}
 	sort.Slice(out, func(i, j int) bool {
@@ -219,108 +170,42 @@ func (s *DiscreteStats) ranked() []kv {
 	return out
 }
 
-func (s *DiscreteStats) summary(a []string) {
-	s.data = a
-	s.count = len(a)
-
-	// Count empty/missing values
-	s.missing = 0
-	s.counter = make(map[string]int)
-
-	for _, row := range a {
-		if row == "" {
-			s.missing++
+// summariseFrequencies counts each value. The missing ones are added up too,
+// and each spelling of them still has its own line.
+func summariseFrequencies(values []string) columnSummary {
+	found := ranked(values)
+	missing := 0
+	for _, each := range found {
+		if isMissing(each.Key) {
+			missing += each.Value
 		}
-		s.counter[row]++
 	}
 
-	s.unique = len(s.counter)
-
-	ss := s.ranked()
-
-	// Build summary with overview first
-	s.summaryData = [][]string{
-		{"Total values", I2S(s.count)},
-		{"Unique values", I2S(s.unique)},
-		{"Empty/Missing", I2S(s.missing)},
+	table := [][]string{
+		{"Total values", I2S(len(values))},
+		{"Unique values", I2S(len(found))},
+		{"Empty/Missing", I2S(missing)},
 		{"", ""},
 		{"Value", "Frequency"},
 		{"─────", "─────────"},
 	}
-
-	// Add top values (limit to prevent excessive display)
-	maxDisplay := 50
-	for i, kv := range ss {
-		if i >= maxDisplay {
-			remaining := len(ss) - maxDisplay
-			s.summaryData = append(s.summaryData, []string{"...", "(" + I2S(remaining) + " more)"})
+	bars := []barRow{}
+	for i, each := range found {
+		if i == maxListedValues {
+			table = append(table, []string{"...", "(" + I2S(len(found)-i) + " more)"})
 			break
 		}
-
-		displayKey := kv.Key
-		if displayKey == "" {
-			displayKey = "(empty)"
+		name := each.Key
+		if name == "" {
+			name = "(empty)"
 		}
-		// Truncate very long values
-		if len(displayKey) > 40 {
-			displayKey = displayKey[:37] + "..."
+		percent := float64(each.Value) / float64(len(values)) * 100
+		table = append(table, []string{truncateText(name, maxListedLength), I2S(each.Value) + " (" + formatStat(percent) + "%)"})
+		if i < maxPlottedValues {
+			bars = append(bars, newBarRow(name, each.Value, len(values)))
 		}
-
-		percent := float64(kv.Value) / float64(s.count) * 100
-		s.summaryData = append(s.summaryData, []string{
-			displayKey,
-			I2S(kv.Value) + " (" + formatStat(percent) + "%)",
-		})
 	}
-}
-func (s *DiscreteStats) getSummaryData() [][]string {
-	return s.summaryData
-}
-
-func (s *DiscreteStats) getSummaryStr(a []string) string {
-	s.summary(a)
-	summaryArray := s.getSummaryData()
-	result := ""
-	for _, i := range summaryArray {
-		var n, v string
-		n, v = i[0], i[1]
-		result = result + "#" + n + " : " + v + "\n"
-	}
-	result = result + "----------\n" + "Top 20 variable\n\n"
-
-	for _, kv := range s.ranked() {
-		result = result + "#" + kv.Key + " : " + I2S(kv.Value) + "\n"
-	}
-
-	return result
-}
-
-// getPlot draws the most frequent values as bars.
-func (s *DiscreteStats) getPlot() string {
-	if len(s.counter) == 0 {
-		return "No data to plot"
-	}
-
-	ranked := s.ranked()
-	if len(ranked) > 15 {
-		ranked = ranked[:15]
-	}
-
-	rows := make([]barRow, 0, len(ranked))
-	total := float64(s.count)
-	for _, kv := range ranked {
-		label := kv.Key
-		if label == "" {
-			label = "(empty)"
-		}
-		rows = append(rows, barRow{
-			label: label,
-			value: float64(kv.Value),
-			note:  fmt.Sprintf("%d (%.0f%%)", kv.Value, float64(kv.Value)/total*100),
-		})
-	}
-
-	return barChart(rows, chartBarWidth)
+	return columnSummary{table, barChart(bars, chartBarWidth)}
 }
 
 // describeMode reports the most common value, or says plainly that there is no
@@ -344,6 +229,11 @@ type barRow struct {
 	label string
 	value float64
 	note  string
+}
+
+// newBarRow is a bar for count out of total.
+func newBarRow(label string, count, total int) barRow {
+	return barRow{label, float64(count), fmt.Sprintf("%d (%.0f%%)", count, float64(count)/float64(total)*100)}
 }
 
 // barChart draws labelled horizontal bars, scaled to the largest value.

@@ -333,6 +333,8 @@ tv automatically detects column types and provides intelligent sorting.
 
 **Type Detection:** When loading data, ftv analyzes each column to determine if it contains strings, numbers, or dates using a 90% confidence threshold.
 
+**Missing values:** Blank cells and `NA`, `N/A`, `NaN` and `null`, in any mix of capitals, count as missing. Type detection, comparisons and statistics leave them out.
+
 **Manual Type Toggle:** Press `t` to cycle through types for the current column:
 - String → Number → Date → String
 - A filter or sort on the column is applied again under the new type. If the filter then matches nothing, ftv removes it and says so.
@@ -357,13 +359,13 @@ Analyze your data with comprehensive statistics and modern ASCII plots.
 - **Visual distribution:** Histogram plot showing data distribution
 
 **For categorical/string columns:**
-- Total values, unique values, missing/empty count
+- Total values, unique values, missing/empty count (each spelling of a missing value still has its own line below)
 - Frequency distribution with percentages
 - **Visual distribution:** Bar chart of top 15 most frequent values
 
 **Important:** When column filters are active, statistics are calculated **only on the filtered/visible data**, not the entire dataset. The dialog title will indicate when statistics are based on filtered data and show the number of active filters.
 
-The statistics dialog features a split-pane layout with numerical stats on the left and an ASCII graph visualization on the right, powered by `asciigraph` for modern, clean plots.
+The statistics dialog features a split-pane layout with numerical stats on the left and a bar chart on the right.
 
 ### Search
 
