@@ -7,12 +7,11 @@ import (
 )
 
 // Application-level state. What the viewer *shows* lives behind view; what
-// remains here is the terminal UI itself, the strings currently painted in the
-// footer, and the input mode needed to recognise a two-key sequence.
+// remains here is the terminal UI itself, the footer, and the input mode
+// needed to recognise a two-key sequence.
 var (
 	app         *tview.Application
 	UI          *tview.Pages
-	mainPage    *tview.Frame
 	bufferTable *tview.Table
 
 	sheets *sheetSet  // every table the input offers; view belongs to its active one
@@ -20,14 +19,10 @@ var (
 	args   Args
 	debug  bool
 
-	statusMessage string // footer centre
-	fileNameStr   string // footer left
-	cursorPosStr  string // footer right
-	footerNotice  string // takes the whole footer until a key or a click
+	foot footer // the writing around the table
 
 	userMovedCursor bool      // whether to keep the cursor pinned while loading
 	lastGPress      time.Time // for recognising "gg"
-
 )
 
 // gRepeatWindow is how long the second 'g' of a "gg" may arrive.
@@ -47,10 +42,7 @@ func initView() {
 	sheets = &sheetSet{list: []*sheet{{view: view, progress: &LoadProgress{}}}}
 	userMovedCursor = false
 	lastGPress = time.Time{}
-	statusMessage = ""
-	fileNameStr = ""
-	cursorPosStr = ""
-	footerNotice = ""
+	foot = footer{}
 }
 
 // stop UI
@@ -70,10 +62,4 @@ func pressedGTwice() bool {
 	}
 	lastGPress = time.Now()
 	return false
-}
-
-// updateFooterWithStatus replaces the footer's centre message, leaving the
-// file name and cursor position as they are.
-func updateFooterWithStatus(status string) {
-	drawFooter(fileNameStr, status, cursorPosStr)
 }

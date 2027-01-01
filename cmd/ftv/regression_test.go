@@ -519,58 +519,6 @@ func TestProgressBar_ShowsSliverForTinyProgress(t *testing.T) {
 	}
 }
 
-// A source with a known size gets a determinate bar; one without gets a
-// spinner, because no honest percentage exists for a stream or a .gz.
-func TestBuildLoadingStatus(t *testing.T) {
-	determinate := buildLoadingStatus(1500, 50, 200, 0)
-	if !strings.Contains(determinate, "█") {
-		t.Errorf("determinate status %q should contain a bar", determinate)
-	}
-	if !strings.Contains(determinate, "25.0%") {
-		t.Errorf("determinate status %q should report 25.0%%", determinate)
-	}
-	if !strings.Contains(determinate, "1,500 rows") {
-		t.Errorf("determinate status %q should report a separated row count", determinate)
-	}
-
-	indeterminate := buildLoadingStatus(42, 0, 0, 0)
-	if strings.Contains(indeterminate, "█") || strings.Contains(indeterminate, "%") {
-		t.Errorf("indeterminate status %q should show neither bar nor percentage", indeterminate)
-	}
-	if !strings.ContainsRune(indeterminate, spinnerFrames[0]) {
-		t.Errorf("indeterminate status %q should show a spinner frame", indeterminate)
-	}
-	if !strings.Contains(indeterminate, "42 rows") {
-		t.Errorf("indeterminate status %q should report the row tally", indeterminate)
-	}
-}
-
-// Bytes beyond the reported total must not produce a bar wider than its width
-// or a percentage above 100.
-func TestBuildLoadingStatus_ClampsOvershoot(t *testing.T) {
-	got := buildLoadingStatus(10, 500, 100, 0)
-	if !strings.Contains(got, "100.0%") {
-		t.Errorf("status %q should clamp to 100.0%%", got)
-	}
-	if strings.Count(got, "█") != progressBarWidth {
-		t.Errorf("status %q should fill exactly %d cells", got, progressBarWidth)
-	}
-}
-
-func TestBuildLoadingStatus_SpinnerAdvances(t *testing.T) {
-	seen := map[rune]bool{}
-	for tick := 0; tick < spinnerTicksPerFrame*len(spinnerFrames); tick++ {
-		for _, r := range buildLoadingStatus(1, 0, 0, tick) {
-			if r >= '⠀' && r <= '⣿' {
-				seen[r] = true
-			}
-		}
-	}
-	if len(seen) != len(spinnerFrames) {
-		t.Errorf("saw %d distinct spinner frames over one cycle, want %d", len(seen), len(spinnerFrames))
-	}
-}
-
 // trickleReader delivers its chunks one Read at a time, pausing between them,
 // standing in for a slow producer on the other end of a pipe.
 type trickleReader struct {
@@ -864,8 +812,9 @@ func TestFileDataCannotSetTerminalHyperlinks(t *testing.T) {
 				switch boundary {
 				case "footer":
 					applyFilter(t, view, 0, FilterOptions{Query: payload, Operator: opContains})
-					drawFooter(payload, payload, payload)
-					primitive = mainPage
+					args.FileName = payload
+					foot.say("%s", payload)
+					_, primitive = UI.GetFrontPage()
 				case "stats":
 					s := &DiscreteStats{}
 					s.summary([]string{payload})
@@ -1384,7 +1333,7 @@ func TestColumnSelectionWaitsForWiderStreamRows(t *testing.T) {
 	if err := drawUI(); err != nil {
 		t.Fatalf("pending column rejected before EOF: %v", err)
 	}
-	if visibleCols() != 0 || buildCursorPosStr(0, 0) != "Waiting for selected columns" {
+	if visibleCols() != 0 || !strings.Contains(footerSays(200), waitingForColumns) {
 		t.Fatal("pending selection did not remain pending")
 	}
 	screen := tcell.NewSimulationScreen("UTF-8")
@@ -1493,7 +1442,7 @@ func TestLoadingKeepsTheTopInViewUntilTheCursorMoves(t *testing.T) {
 		release <- []string{"early"}
 	}
 	v.waitFor("the first rows", func() bool { return visibleRows() == intakeDetectLines })
-	v.waitFor("the footer to count them", func() bool { return strings.Contains(fileNameStr, "9×1") })
+	v.waitFor("the footer to count them", func() bool { return strings.Contains(footerSays(200), "9×1") })
 	for i := 0; i < 500; i++ {
 		release <- []string{"later"}
 	}
@@ -1895,8 +1844,8 @@ func TestView_ColumnKeysWaitForARequestedColumn(t *testing.T) {
 			if app.GetFocus() != bufferTable {
 				t.Errorf("%v opened a dialog with no column to act on", key)
 			}
-			if statusMessage != "Waiting for selected columns" {
-				t.Errorf("%v: the footer says %q", key, statusMessage)
+			if foot.message != waitingForColumns {
+				t.Errorf("%v: the footer says %q", key, foot.message)
 			}
 		})
 	}
@@ -2003,8 +1952,8 @@ func TestView_FilterThatNeverMatchesIsRemovedWhenLoaded(t *testing.T) {
 			if _, there := view.FilterAt(0); !there || view.FilterCount() != 1 {
 				t.Errorf("header %d: the wrong filter was removed", header)
 			}
-			if !strings.Contains(statusMessage, "No rows match") {
-				t.Errorf("header %d: the footer says %q", header, statusMessage)
+			if !strings.Contains(foot.message, "No rows match") {
+				t.Errorf("header %d: the footer says %q", header, foot.message)
 			}
 		})
 	}
@@ -2159,8 +2108,8 @@ func TestView_ChangingATypeAppliesItToTheFilterAndTheSort(t *testing.T) {
 		if view.Filtered() || view.DataRows() != 6 {
 			t.Errorf("the filter that matches nothing stayed, leaving %d rows", view.DataRows())
 		}
-		if !strings.Contains(statusMessage, "No rows match") {
-			t.Errorf("the footer says %q", statusMessage)
+		if !strings.Contains(foot.message, "No rows match") {
+			t.Errorf("the footer says %q", foot.message)
 		}
 	})
 }
@@ -2278,5 +2227,106 @@ func TestView_RowsAndColumnsAppearTogether(t *testing.T) {
 	v.RowsArrived()
 	if rows, cols := v.Dims(); rows != 2 || cols != 2 {
 		t.Errorf("after it did there are %d rows and %d columns", rows, cols)
+	}
+}
+
+// ============================================================
+// The footer owns its text
+// ============================================================
+
+// bottomLine is the footer as painted.
+func (v *viewerUnderTest) bottomLine() string {
+	v.t.Helper()
+	lines := strings.Split(strings.TrimRight(v.text(), "\n"), "\n")
+	return lines[len(lines)-1]
+}
+
+// The count of rows stayed at the whole table's under a filter, and a message
+// of any length was painted over it.
+func TestFooter_ShowsTheCountAndTheMessageSideBySide(t *testing.T) {
+	v := startTable(t, []string{"name", "n"}, []string{"pear", "3"}, []string{"apple", "1"}, []string{"fig", "2"})
+	v.press('f', tcell.KeyTab, "pear", tcell.KeyEnter)
+	for _, width := range []int{120, 100, 90} {
+		v.on(func() { v.screen.SetSize(width, 30) })
+		line := v.bottomLine()
+		for _, part := range []string{"book.xlsx  1 of 3×2", "Filtered: 1 rows match", "c1/2"} {
+			if !strings.Contains(line, part) {
+				t.Errorf("at %d columns the footer lacks %q:\n%s", width, part, line)
+			}
+		}
+	}
+	v.press('r')
+	if line := v.bottomLine(); !strings.Contains(line, "book.xlsx  3×2") {
+		t.Errorf("without the filter the footer is\n%s", line)
+	}
+}
+
+// While a file loaded, the progress took the place of any message within 20 ms.
+func TestFooter_MessageOutlastsTheProgress(t *testing.T) {
+	d := startNumberedRows(t, 20)
+	d.press('f', tcell.KeyTab, "row1", tcell.KeyEnter)
+	time.Sleep(10 * progressRefreshInterval)
+	if line := d.bottomLine(); !strings.Contains(line, "Filtered: 11 rows match") {
+		t.Errorf("200 ms later the message is gone:\n%s", line)
+	}
+	d.press('j')
+	if line := d.bottomLine(); !strings.Contains(line, "%") {
+		t.Errorf("after a key the progress is not back:\n%s", line)
+	}
+	d.finish()
+	if line := d.bottomLine(); !strings.Contains(line, "Loaded 21 rows") {
+		t.Errorf("once loaded the footer is\n%s", line)
+	}
+}
+
+// Nothing else repaints the screen once a load has ended, so what was said near
+// its end would stay until the next key.
+func TestFooter_MessageGivesWayAfterTheLoadToo(t *testing.T) {
+	d := startNumberedRows(t, 20)
+	d.press('f', tcell.KeyTab, "row1", tcell.KeyEnter)
+	d.finish()
+	if line := d.bottomLine(); !strings.Contains(line, "Filtered: 11 rows match") {
+		t.Errorf("the end of the load took the message away:\n%s", line)
+	}
+	time.Sleep(messageTime + 20*progressRefreshInterval)
+	done := make(chan string)
+	go app.QueueUpdate(func() { done <- d.painted() }) // as it is, without painting it
+	if text := <-done; !strings.Contains(text, "Loaded 21 rows") {
+		t.Errorf("the message is still there:\n%s", text)
+	}
+}
+
+// A filter can be removed by the end of a load while another sheet is on screen.
+func TestFooter_SaysWhatHappenedOffScreen(t *testing.T) {
+	release := make(chan []string, 100)
+	v := startViewer(t, &sheetSet{list: []*sheet{
+		fixedSheet("First", []string{"a"}, []string{"1"}),
+		slowSheet("Slow", release, io.EOF),
+	}})
+	v.press(tcell.KeyTab)
+	rows := [][]string{{"n"}}
+	for _, n := range numbers(0, 19) {
+		rows = append(rows, []string{n})
+	}
+	sendRows(release, rows...)
+	v.waitFor("the first rows", func() bool { return view.DataRows() == 20 })
+	v.press('f', tcell.KeyTab, "none", tcell.KeyEnter, tcell.KeyTab)
+	close(release)
+	v.waitFor("the other sheet to load", func() bool { return !sheets.list[1].view.Loading() })
+	if text := v.text(); strings.Contains(text, "No rows match") {
+		t.Errorf("the other sheet's news is on this one:\n%s", text)
+	}
+	v.press(tcell.KeyTab)
+	if line := v.bottomLine(); !strings.Contains(line, "No rows match, so the filter was removed") {
+		t.Errorf("back on the sheet the footer is\n%s", line)
+	}
+}
+
+// The help described ways to combine filters that do not exist.
+func TestHelp_DescribesOnlyFiltersThatExist(t *testing.T) {
+	for _, word := range []string{"OR:", "AND:", "ROR:"} {
+		if strings.Contains(getHelpContent(), word) {
+			t.Errorf("the help describes %s", word)
+		}
 	}
 }

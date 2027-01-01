@@ -8,7 +8,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ```sh
 pixi run go build -o ftv .          # build
-pixi run go test ./...              # all tests (~4s, 206 test funcs)
+pixi run go test ./...              # all tests (~8s, 219 test funcs)
 pixi run go test -race ./...        # what `make test` runs
 pixi run go test -run TestIntake_PreservesRowOrder -v ./...   # single test
 pixi run go build -o ftv ./cmd/ftv   # the command is not at the module root
@@ -26,7 +26,7 @@ Test fixtures live in `data/test/` at the repository root (reached from tests as
 
 ## Architecture
 
-One `package main` in `cmd/ftv/`, ~6.6k lines across 19 non-test files, no subpackages. The command lives in a subdirectory for one reason: `go install` names a binary after its directory, so this is what makes `go install …/cmd/ftv@latest` produce `ftv` rather than `FastTableViewer`. Work flows through five modules, each with a small interface and the complexity behind it.
+One `package main` in `cmd/ftv/`, ~6.6k lines across 20 non-test files, no subpackages. The command lives in a subdirectory for one reason: `go install` names a binary after its directory, so this is what makes `go install …/cmd/ftv@latest` produce `ftv` rather than `FastTableViewer`. Work flows through five modules, each with a small interface and the complexity behind it.
 
 ```
 ftv.go ──► Intake ──► Buffer ◄── ViewState ◄── ui.go
@@ -65,7 +65,7 @@ Every input is a `sheetSet`; a text file or a pipe is a set of one, so there is 
 
 - Like `ViewState`, `sheets` belongs to the event loop. `refreshWhileLoading` runs beside it, so it touches viewer state only inside queued updates. It tells its sheet's `ViewState` about new rows whether or not that sheet is on screen, and repaints only while it is.
 - A failed load clears the sheet's `view`, so choosing it again retries, and goes back to the sheet the user came from or any other that is loaded. With none, it is fatal. `failSheet` decides this on the event loop, for the starting sheet too.
-- Show a sheet's error with `showNotice`, not `drawFooter`: a load still running repaints the footer every 20 ms, and at 80 columns the three footer texts overlap. A notice has the whole footer until a key or a click.
+- Show a sheet's error with `foot.showNotice`, not `foot.say`: an error can be long, and a message said during a load gives way to the progress. Anything to report about a sheet that is off screen goes in its `news`, which is said when it is back.
 - An empty sheet has no column under the cursor, so `keyWorksNow` passes only `?` and `q` there, and the sheet keys are handled before it. It also keeps `f` and `r` working when a filter has left nothing, and says what is missing while the columns asked for are still to come.
 
 ### Buffer — the table (`buffer.go`)
@@ -118,6 +118,15 @@ A dialog sizes itself with `panelHeight` and pads with `backdrop()` rather than 
 
 `statsSummary` has two adapters, `ContinuousStats` and `DiscreteStats`. Its interface carries an **ordering constraint**: `summary(col)` populates internal fields, so `getSummaryData()` and `getPlot()` return empty/"No data to plot" if called first. `ui.go` calls `summary` before `showStatsDialog`. This is the one module not yet deepened.
 
+### Footer — the writing around the table (`footer.go`)
+
+Callers say what happened, with `foot.say`, and nothing else. The file, the counts, the cursor, the progress and the filter line above the table are worked out from the sheet on screen each time it is painted, in `framedTable.Draw`, so there is nothing to keep up to date. Don't build or store any of them elsewhere: three cached strings used to go stale and had to be passed to every call.
+
+- **`layout` decides the text for a width and a time, and draws nothing**, so a test needs no screen. `fit` lists what is spared as space runs out: first the hints, then the hidden-column count, the progress bar, the column's name and type, and last the end of the message. The parts are set out as one line, because three texts aligned left, centre and right paint over each other.
+- **A message said during a load lasts `messageTime` or until the next key**, then the progress returns. Once loaded it stays until the next message. `userActed` must come before whatever a key does, or it would clear the message that key gives.
+- Colour text with `paint`. `escapeMarkup` ends the colour at the first bracket, which is fine only where the surrounding text has the default one.
+- The progress is a determinate bar when the source's size is known, and a spinner with a row tally when it is not (a stream or a `.gz`, where no honest percentage exists).
+
 ### UI (`ui.go`)
 
 `drawUI()` runs once after the first rows land and wires everything: it builds `bufferTable` and installs one large `SetInputCapture` closure holding every key binding, plus mouse and selection handlers. Search and filter modals are built inline there.
@@ -126,11 +135,9 @@ A dialog sizes itself with `panelHeight` and pads with `backdrop()` rather than 
 
 Column width and alignment come from `ViewState.Layout`. Widths are measured from the header and up to `measureRows` values, and alignment follows the column's type: a column asks for the width its content needs, numbers and dates align right, and only a column truncated by `maxColumnWidth` takes a share of leftover width. Every column used to get an equal share, so a two-character number sat in a seventeen-character field. **Measurement has to be repeated as rows arrive** — `drawUI` runs as soon as the first batch lands, so measuring only there sizes every column from about ten rows; `RowsArrived` measures until it has a full sample, and `EndLoad` once more. There is deliberately no full-table painter: materialising every cell cost roughly 1.7KB per row, so a 48MB file needed about 2GB and a third of a second per repaint, and the UI could not keep up with a load. Nothing needs to repaint after a state change — tview redraws after each event and pulls what it needs.
 
-While loading, `refreshWhileLoading` repaints only the footer, on a 20 ms ticker, showing a determinate bar when the source size is known and a spinner with a row tally when it is not (a stream or a `.gz`, where no honest percentage exists). `buildLoadingStatus` renders it and `drawFooter` is the one footer renderer — the loading path used to rebuild the footer itself, in a different palette and without the filter strip.
-
 `placeCursor` puts the table's cursor where the view has it on each tick, and until the user moves it holds both the cursor and the scroll offset at the top. tview follows the end of a table that was first painted with rows to spare, which otherwise leaves the cursor on row one and the last rows on screen.
 
-`init.go` holds what is left at package level: the tview handles, `sheets`, `view`, `args`, `debug`, the three footer strings, and the input state for recognising `gg` (a timestamp, checked on the event loop — the flag it replaced was cleared by a timer goroutine).
+`init.go` holds what is left at package level: the tview handles, `sheets`, `view`, `args`, `debug`, `foot`, and the input state for recognising `gg` (a timestamp, checked on the event loop — the flag it replaced was cleared by a timer goroutine).
 
 ## Testing conventions
 

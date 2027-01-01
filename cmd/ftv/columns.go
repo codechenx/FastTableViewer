@@ -170,12 +170,11 @@ func hideSelectedColumn() {
 // none. It reports whether it went through.
 func columnsChanged(err error) bool {
 	if err != nil {
-		drawFooter(fileNameStr, err.Error(), cursorPosStr)
+		foot.say("%s", err)
 		return false
 	}
 	bufferTable.Select(view.Cursor())
-	fileNameStr = buildFileInfoStr()
-	drawFooter(fileNameStr, "Column visibility updated", cursorPosStr)
+	foot.say("Column visibility updated")
 	return true
 }
 

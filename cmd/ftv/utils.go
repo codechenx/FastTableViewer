@@ -127,9 +127,6 @@ func getHelpContent() string {
   [yellow]f[-]                   Filter rows by current column value
                     • Apply filters to multiple columns
                     • Edit filter: press f on filtered column
-                    OR: same cell has either term
-                    AND: same cell has both terms
-                    ROR: different rows, any match (uppercase only)
   [yellow]r[-]                   Remove filter from current column
 
 [::b][purple]🏷️  Data Type[white]
