@@ -104,6 +104,9 @@ func (v *ViewState) BeginLoad() *Buffer {
 	return v.table
 }
 
+// Loading reports whether rows are still to come.
+func (v *ViewState) Loading() bool { return v.loading }
+
 // RowsArrived takes in whatever the load has added since the last call. The
 // cost is that of the new rows alone, so it can be called on every repaint.
 func (v *ViewState) RowsArrived() {
@@ -198,6 +201,10 @@ func (v *ViewState) DataRows() int {
 	rows, _ := v.Dims()
 	return max(rows-v.headerRows(), 0)
 }
+
+// TotalRows returns how many rows there are, filtered out or not, without the
+// header.
+func (v *ViewState) TotalRows() int { return max(v.taken-v.headerRows(), 0) }
 
 // Cell returns the value at a place on screen, and whether there is such a
 // place.

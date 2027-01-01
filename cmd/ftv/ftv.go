@@ -184,7 +184,6 @@ func loadProgressively(s *sheet, intake Intake, piped bool) {
 	if exitIfEmpty(buf, piped) {
 		return
 	}
-	statusMessage = s.status()
 	fatalError(drawUI())
 
 	// Only the starting sheet answers to --columns.
@@ -200,7 +199,6 @@ func refreshWhileLoading(app *tview.Application, s *sheet, done <-chan error, lo
 	ticker := time.NewTicker(progressRefreshInterval)
 	defer ticker.Stop()
 
-	tick := 0
 	for {
 		select {
 		case err := <-done:
@@ -213,33 +211,29 @@ func refreshWhileLoading(app *tview.Application, s *sheet, done <-chan error, lo
 				if loaded != nil {
 					loaded()
 				}
-				s.filtersRemoved = s.view.EndLoad()
+				if removed := s.view.EndLoad(); removed == 1 {
+					s.news = "No rows match, so the filter was removed"
+				} else if removed > 1 {
+					s.news = "No rows match, so " + I2S(removed) + " filters were removed"
+				}
 				if sheets.active() == s {
 					showLoaded(s)
 				}
 			})
+			// Anything said during the load has had its time by then.
+			time.Sleep(messageTime)
+			app.QueueUpdateDraw(func() {})
 			return
 
 		case <-ticker.C:
-			tick++
 			app.QueueUpdateDraw(func() {
 				s.view.RowsArrived()
 				if sheets.active() == s {
-					showLoading(s, tick)
+					placeCursor()
 				}
 			})
 		}
 	}
-}
-
-// showLoading repaints the readout while rows arrive.
-func showLoading(s *sheet, tick int) {
-	placeCursor()
-	fileNameStr = buildFileInfoStr()
-	cursorPosStr = buildCursorPosStr(view.Cursor())
-
-	rows, loaded, total, _ := s.progress.Snapshot()
-	updateFooterWithStatus(buildLoadingStatus(rows, loaded, total, tick))
 }
 
 // placeCursor puts the table's cursor where the view has it, since taking in
@@ -259,13 +253,13 @@ func placeCursor() {
 	}
 }
 
-// showLoaded repaints once every row is in.
+// showLoaded settles the screen once every row is in.
 func showLoaded(s *sheet) {
 	placeCursor()
-	fileNameStr = buildFileInfoStr()
-	cursorPosStr = buildCursorPosStr(view.Cursor())
-	updateFooterWithStatus(s.status())
-	s.filtersRemoved = 0 // said once
+	if s.news != "" {
+		foot.say("%s", s.news)
+		s.news = ""
+	}
 }
 
 // exitIfEmpty reports whether there is nothing to show, having said so.

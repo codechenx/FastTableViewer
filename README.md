@@ -280,7 +280,7 @@ ftv uses vim-inspired keybindings for intuitive navigation.
 
 Press `c` to choose which columns appear in the table. Use the arrow keys or `j` and `k` to move through the list. Press Space to toggle a column or Enter to apply the selection. Press Esc or `q` to cancel. Press `x` in the table to hide the current column. At least one column must remain visible.
 
-The picker shows each column's original number and name. Hidden columns keep their values, data types, and active filters. The footer shows the hidden count, and the picker marks columns with active filters. Search visits visible columns only.
+The picker shows each column's original number and name. Hidden columns keep their values, data types, and active filters. The footer shows the hidden count when there is room for it, and the picker marks columns with active filters. Search visits visible columns only.
 
 `--columns` and `--hide-columns` set the initial visibility. They affect only the display. ftv keeps all fields in memory, including fields read from a pipe. Use `c` to restore hidden columns without reloading the input.
 
@@ -320,6 +320,7 @@ ftv huge_dataset.csv --async=false
 - Files show percentage: `Loading... 45.2%` → `Loaded 1,000,000 rows`
 - Pipes show row count: `Loading... 5,234 rows` → `Loaded 10,000 rows`
 - Updates at 50 FPS for smooth rendering
+- What a key did is shown for three seconds or until the next key, then the progress returns
 
 **Working while it loads:**
 - A filter shows matching rows as they arrive. If nothing matches by the end of the load, ftv removes the filter and says so.
@@ -449,7 +450,7 @@ Show only rows where specific columns match your criteria. **Supports filtering 
 - All filters are combined with AND logic (rows must match all active filters)
 - Each column can have different filter criteria including operators
 - Press `f` on a filtered column to edit or remove its filter (empty query removes the filter)
-- The footer shows how many filters are active
+- The footer shows how many rows match, such as `12 of 3,000×8`
 - Filtered column headers display 🔎 icons with orange background
 
 **Operators:**
@@ -508,8 +509,8 @@ Navigate to filtered column → Press r
 **Visual Feedback:**
 - When a filter is active, the filtered column header displays 🔎 icons and an orange background
 - A dedicated **filter strip** appears above the main footer showing the active filter on the current column.
-- Filter strip format: `🔎 Filter Active: [Column Name] [operator] "query"  |  Press 'r' to clear`
-- The strip automatically hides when you move to a different column
+- Filter strip format: `🔎 Filter Active: [Column Name] operator "query"  |  2 filters total  |  Press 'r' to remove this filter`
+- On a column without a filter, the strip says how many filters are active
 - Press `r` to clear the filter and return to normal view
 
 
@@ -618,8 +619,8 @@ ftv data.txt -s "  "
 - **Can't find data?** Use `/` to search across all cells
 - **Too many columns?** Use `--columns` to show only what you need
 - **Long text?** Press `Enter` to read the complete record
-- **Wrong sort order?** Press `t` to change the column type, then `s` to re-sort
-- **Complex filtering?** Use `OR` for alternatives, `AND` for requirements, `ROR` to combine results
+- **Wrong sort order?** Press `t` to change the column type, which sorts the column again
+- **Complex filtering?** Filter several columns to require all of them, or use the `regex` operator for alternatives, such as `error|warning`
 - **Need insights?** Press `i` for comprehensive statistics with visual plots - histograms for numeric data, frequency charts for categorical data
 - **Prefer mouse?** Click cells to select them, use scroll wheel to navigate, and click buttons in dialogs
 

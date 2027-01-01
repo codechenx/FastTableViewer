@@ -218,7 +218,7 @@ func (v *viewerUnderTest) waitLoaded(name string) {
 	v.t.Helper()
 	v.waitFor(name+" to load", func() bool {
 		_, _, _, complete := sheets.active().progress.Snapshot()
-		return sheets.active().name == name && complete && !strings.Contains(statusMessage, "%")
+		return sheets.active().name == name && complete && !view.Loading()
 	})
 }
 
@@ -377,7 +377,7 @@ func TestSheets_BackgroundLoadLeavesTheScreenAlone(t *testing.T) {
 	}})
 	v.press('j')
 	v.press(tcell.KeyTab)
-	v.waitFor("the loading readout", func() bool { return sheets.current == 1 && strings.Contains(statusMessage, "%") })
+	v.waitFor("the loading readout", func() bool { return sheets.current == 1 && strings.Contains(footerSays(200), "%") })
 	v.press('i', 's', tcell.KeyEnter) // nothing has arrived, so there is nothing to act on
 
 	v.press(tcell.KeyTab)
@@ -446,11 +446,12 @@ func TestSheetStrip_AlwaysShowsTheCurrentSheet(t *testing.T) {
 				t.Errorf("sheet %q at width %d takes %d cells: %q", s.name, width, used, names)
 			}
 			// A narrow terminal may cut the name short, but never drop it.
-			want := escapeMarkup("[" + s.name[:1])
+			want := "[" + s.name[:1]
 			if width >= 60 {
-				want = escapeMarkup("[" + s.name + "]")
+				want = "[" + s.name + "]"
 			}
-			if s.name[0] < 0x80 && width >= 20 && !strings.Contains(names, want) {
+			painted := tview.NewTextView().SetDynamicColors(true).SetText(names).GetText(true)
+			if s.name[0] < 0x80 && width >= 20 && !strings.Contains(painted, want) {
 				t.Errorf("sheet %q is missing at width %d: %q", s.name, width, names)
 			}
 			if hidden := strings.Contains(names, "Secret"); hidden != (s.name == "Secret") && width == 200 {
@@ -471,4 +472,24 @@ func TestTableShowsLineBreaksAsSpaces(t *testing.T) {
 			t.Errorf("the row viewer lost the line break: %q", text)
 		}
 	})
+}
+
+// Only the bracket before the current sheet's name was in its colour: the tag
+// that keeps the bracket literal also ended it.
+func TestSheetStrip_CurrentNameHasItsColour(t *testing.T) {
+	screen := tcell.NewSimulationScreen("UTF-8")
+	if err := screen.Init(); err != nil {
+		t.Fatal(err)
+	}
+	defer screen.Fini()
+	names, _ := sheetStrip(&sheetSet{list: []*sheet{{name: "One"}, {name: "Two"}}, current: 1}, 60)
+	tview.Print(screen, names, 0, 0, 60, tview.AlignLeft, footerCentreColor)
+	for x, want := range "One   [Two]" {
+		got, _, style, _ := screen.GetContent(x, 0)
+		colour, _, attrs := style.Decompose()
+		current := x >= 6
+		if got != want || (colour == footerLeftColor) != current || (attrs&tcell.AttrBold != 0) != current {
+			t.Errorf("cell %d is %q, %v, attributes %v", x, got, colour, attrs)
+		}
+	}
 }

@@ -2,96 +2,11 @@ package main
 
 import (
 	"fmt"
-	"path/filepath"
-	"slices"
 	"strings"
 
 	"github.com/gdamore/tcell/v2"
 	"github.com/rivo/tview"
 )
-
-// Footer palette. One set of colours, used by the single footer renderer, so
-// the loading status and the post-load status cannot drift apart.
-var (
-	footerLeftColor   = tcell.NewRGBColor(255, 150, 50)
-	footerCentreColor = tcell.NewRGBColor(100, 200, 255)
-	footerRightColor  = tcell.NewRGBColor(150, 255, 150)
-	filterStripColor  = tcell.NewRGBColor(255, 140, 0)
-)
-
-const (
-	// progressBarWidth is the cell width of the determinate loading bar.
-	progressBarWidth = 22
-
-	// spinnerTicksPerFrame slows the indeterminate spinner down from the
-	// refresh rate to something readable.
-	spinnerTicksPerFrame = 4
-
-	// noticeMaxLines keeps a long notice from crowding out the table.
-	noticeMaxLines = 3
-)
-
-// spinnerFrames animates the indeterminate case, where no total is knowable.
-var spinnerFrames = []rune{'⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'}
-
-// drawFooter repaints the filter strip and the footer. It is the only place
-// either is rendered: the loading path used to rebuild the footer itself, in a
-// different palette and without the filter strip.
-func drawFooter(left, centre, right string) {
-	if mainPage == nil {
-		return
-	}
-	statusMessage = centre
-
-	mainPage.Clear()
-	_, column := view.Cursor()
-	if strip := buildFilterInfoStr(column); strip != "" {
-		mainPage.AddText(escapeMarkup(strip), true, tview.AlignCenter, filterStripColor)
-	}
-	if footerNotice != "" {
-		_, _, width, _ := mainPage.GetInnerRect()
-		lines := tview.WordWrap(escapeMarkup(footerNotice), width)
-		lines = lines[:min(len(lines), noticeMaxLines)]
-		for _, line := range slices.Backward(lines) { // the frame stacks them upwards
-			mainPage.AddText(line, false, tview.AlignLeft, footerLeftColor)
-		}
-		return
-	}
-	mainPage.AddText(escapeMarkup(left), false, tview.AlignLeft, footerLeftColor).
-		AddText(escapeMarkup(centre), false, tview.AlignCenter, footerCentreColor).
-		AddText(escapeMarkup(right), false, tview.AlignRight, footerRightColor)
-}
-
-// showNotice gives the whole footer to a message that must be read. It stays
-// until a key or a click, whatever else repaints the footer meanwhile.
-func showNotice(text string) {
-	footerNotice = text
-	updateFooterWithStatus(statusMessage)
-}
-
-// clearNotice gives the footer back.
-func clearNotice() {
-	if footerNotice != "" {
-		showNotice("")
-	}
-}
-
-// buildLoadingStatus renders load progress for the footer. A source whose size
-// is known gets a determinate bar; a stream or a compressed file, whose total
-// cannot be known ahead of time, gets a spinner and a row tally.
-func buildLoadingStatus(rows int, loaded, total int64, tick int) string {
-	if total <= 0 {
-		frame := spinnerFrames[(tick/spinnerTicksPerFrame)%len(spinnerFrames)]
-		return fmt.Sprintf("%c  Loading  %s rows", frame, formatCount(rows))
-	}
-
-	percent := float64(loaded) * 100 / float64(total)
-	if percent > 100 {
-		percent = 100
-	}
-	return fmt.Sprintf("%s %5.1f%%  %s rows",
-		progressBar(percent, progressBarWidth), percent, formatCount(rows))
-}
 
 // backdropColor dims whatever a dialog is covering.
 var backdropColor = tcell.NewRGBColor(12, 14, 18)
@@ -102,61 +17,9 @@ func backdrop() *tview.Box {
 	return tview.NewBox().SetBackgroundColor(backdropColor)
 }
 
-// buildFileInfoStr names the source and its shape, so the size of what is
-// loaded is visible without opening the stats panel.
-func buildFileInfoStr() string {
-	return fmt.Sprintf("%s  %s×%d  ·  %d hidden  ·  c columns  ·  ? help",
-		filepath.Base(args.FileName), formatCount(view.DataRows()), visibleCols(), view.HiddenColumns())
-}
-
 // visibleRows and visibleCols are the bounds navigation clamps against.
 func visibleRows() int { rows, _ := view.Dims(); return rows }
 func visibleCols() int { _, cols := view.Dims(); return cols }
-
-// waitingForColumns is said while every column asked for is still to come.
-const waitingForColumns = "Waiting for selected columns"
-
-// buildCursorPosStr names where the cursor is and what it is sitting in. The
-// old readout was "Column Type: Str  |  0,0": a bare pair of indices with no
-// totals to measure them against, and no name for the column they referred to.
-func buildCursorPosStr(row, column int) string {
-	rows, cols := view.Dims()
-	if rows == 0 {
-		return "" // an empty sheet, or one whose rows are still to come
-	}
-	if column >= cols {
-		return waitingForColumns
-	}
-	rowFreeze, _ := view.Freeze()
-
-	// Report the position within the data, counting from one.
-	dataRow := row - rowFreeze + 1
-	dataRows := rows - rowFreeze
-
-	where := fmt.Sprintf("r%s/%s  c%d/%d", formatCount(dataRow), formatCount(dataRows), column+1, cols)
-	if dataRow < 1 {
-		where = fmt.Sprintf("header  c%d/%d", column+1, cols)
-	}
-
-	return fmt.Sprintf("%s · %s   %s  ", view.ColumnName(column), type2name(view.ColType(column)), where)
-}
-
-// buildFilterInfoStr builds the filter information string for the top strip
-// Shows all active filters or current column filter when cursor is on a filtered column
-func buildFilterInfoStr(currentColumn int) string {
-	if !view.Filtered() {
-		return "" // No filter active
-	}
-
-	// Check if current column has a filter
-	if opts, hasFilter := view.FilterAt(currentColumn); hasFilter {
-		return fmt.Sprintf("🔎 Filter Active: [%s] %s \"%s\"  |  %d filters total  |  Press 'r' to remove this filter",
-			view.ColumnName(currentColumn), opts.Operator, opts.Query, view.FilterCount())
-	}
-
-	// Show summary if cursor is not on a filtered column
-	return fmt.Sprintf("🔎 %d filters active  |  Navigate to filtered column and press 'r' to remove", view.FilterCount())
-}
 
 // keyWorksNow reports whether what a key needs is on screen, and if not, why
 // when that is worth saying. Nearly every key acts on a cell or its column.
@@ -232,24 +95,13 @@ func drawUI() error {
 		Attributes(tcell.AttrBold))
 
 	//main page init with modern styling
-	cursorPosStr = buildCursorPosStr(0, 0) //footer right
-	if statusMessage == "" {
-		statusMessage = "All Done"
-		if visibleRows() == 0 {
-			statusMessage = emptySheetStatus
-		}
-	}
-	fileNameStr = buildFileInfoStr() //footer left
-
 	var body tview.Primitive = bufferTable
 	if len(sheets.list) > 1 {
 		body = tview.NewFlex().SetDirection(tview.FlexRow).
 			AddItem(bufferTable, 0, 1, true).
 			AddItem(newSheetStrip(), 1, 0, false)
 	}
-	mainPage = tview.NewFrame(body).
-		SetBorders(0, 0, 0, 0, 0, 0)
-	drawFooter(fileNameStr, statusMessage, cursorPosStr)
+	mainPage := framedTable{tview.NewFrame(body).SetBorders(0, 0, 0, 0, 0, 0)}
 
 	//UI init - add pages to UI container
 	UI = tview.NewPages()
@@ -264,21 +116,17 @@ func drawUI() error {
 		}
 
 		view.SetCursor(row, column)
-		cursorPosStr = buildCursorPosStr(row, column)
-
-		// Rebuild the page with filter strip based on current column
-		drawFooter(fileNameStr, statusMessage, cursorPosStr)
 	})
 
 	//bufferTable HotKey Event
 	bufferTable.SetInputCapture(func(event *tcell.EventKey) *tcell.EventKey {
-		clearNotice()
+		foot.userActed()
 		if handleSheetKey(event) {
 			return nil
 		}
 		if works, why := keyWorksNow(event); !works {
 			if why != "" {
-				drawFooter(fileNameStr, why, cursorPosStr)
+				foot.say("%s", why)
 			}
 			return nil
 		}
@@ -448,11 +296,9 @@ func drawUI() error {
 						if useRegex {
 							searchMode = "regex matches"
 						}
-						drawFooter(fileNameStr,
-							fmt.Sprintf("Found %d %s (1/%d)", found, searchMode, found),
-							cursorPosStr)
+						foot.say("Found %d %s (1/%d)", found, searchMode, found)
 					} else {
-						drawFooter(fileNameStr, "No matches found", cursorPosStr)
+						foot.say("No matches found")
 					}
 				}
 				UI.HidePage("searchModal")
@@ -524,11 +370,9 @@ func drawUI() error {
 		if event.Key() == tcell.KeyRune && event.Rune() == 'n' {
 			if match, ok := view.NextMatch(); ok {
 				bufferTable.Select(match.Row, match.Col)
-				drawFooter(fileNameStr,
-					fmt.Sprintf("Match %d/%d", view.MatchIndex(), view.MatchCount()),
-					cursorPosStr)
+				foot.say("Match %d/%d", view.MatchIndex(), view.MatchCount())
 			} else if view.Searching() {
-				drawFooter(fileNameStr, "No search results. Press / to search", cursorPosStr)
+				foot.say("No search results. Press / to search")
 			}
 			return nil
 		}
@@ -537,11 +381,9 @@ func drawUI() error {
 		if event.Key() == tcell.KeyRune && event.Rune() == 'N' {
 			if match, ok := view.PrevMatch(); ok {
 				bufferTable.Select(match.Row, match.Col)
-				drawFooter(fileNameStr,
-					fmt.Sprintf("Match %d/%d", view.MatchIndex(), view.MatchCount()),
-					cursorPosStr)
+				foot.say("Match %d/%d", view.MatchIndex(), view.MatchCount())
 			} else if view.Searching() {
-				drawFooter(fileNameStr, "No search results. Press / to search", cursorPosStr)
+				foot.say("No search results. Press / to search")
 			}
 			return nil
 		}
@@ -550,7 +392,7 @@ func drawUI() error {
 		if event.Key() == tcell.KeyEscape {
 			if view.Searching() {
 				view.ClearSearch()
-				drawFooter(fileNameStr, "Search cleared", cursorPosStr)
+				foot.say("Search cleared")
 			}
 			return nil
 		}
@@ -596,7 +438,7 @@ func drawUI() error {
 				operator := operators[selectedOperatorIndex]
 
 				if query != "" {
-					drawFooter(fileNameStr, "Filtering...", cursorPosStr)
+					foot.say("Filtering...")
 					app.ForceDraw()
 
 					rows, kept, err := view.ApplyFilter(column, FilterOptions{
@@ -605,7 +447,7 @@ func drawUI() error {
 						CaseSensitive: caseSensitive,
 					})
 					if err != nil {
-						drawFooter(fileNameStr, "The filter was not applied", cursorPosStr)
+						foot.say("The filter was not applied")
 						showPatternError(filterForm, err)
 						return
 					}
@@ -614,25 +456,19 @@ func drawUI() error {
 					}
 					switch {
 					case !kept:
-						drawFooter(fileNameStr, "No rows match filters", cursorPosStr)
+						foot.say("No rows match filters")
 					case rows == 0:
-						drawFooter(fileNameStr,
-							fmt.Sprintf("No matches yet (%d filters active, r to reset)", view.FilterCount()),
-							cursorPosStr)
+						foot.say("No matches yet (%d filters active, r to reset)", view.FilterCount())
 					default:
-						drawFooter(fileNameStr,
-							fmt.Sprintf("Filtered: %d rows match (%d filters active, r to reset)", rows, view.FilterCount()),
-							cursorPosStr)
+						foot.say("Filtered: %d rows match (%d filters active, r to reset)", rows, view.FilterCount())
 					}
 				} else if view.ClearFilter(column) {
 					// An empty query removes this column's filter.
 					bufferTable.Select(0, column) // Stay at same column
 					if view.Filtered() {
-						drawFooter(fileNameStr,
-							fmt.Sprintf("Filter removed: %d rows match (%d filters active)", view.DataRows(), view.FilterCount()),
-							cursorPosStr)
+						foot.say("Filter removed: %d rows match (%d filters active)", view.DataRows(), view.FilterCount())
 					} else {
-						drawFooter(fileNameStr, "All filters cleared - showing all rows", cursorPosStr)
+						foot.say("All filters cleared - showing all rows")
 					}
 				}
 				UI.HidePage("filterModal")
@@ -722,14 +558,12 @@ func drawUI() error {
 				if view.ClearFilter(column) {
 					bufferTable.Select(view.Cursor())
 					if view.Filtered() {
-						drawFooter(fileNameStr,
-							fmt.Sprintf("Filter removed from current column: %d rows match (%d filters active)", view.DataRows(), view.FilterCount()),
-							cursorPosStr)
+						foot.say("Filter removed from current column: %d rows match (%d filters active)", view.DataRows(), view.FilterCount())
 					} else {
-						drawFooter(fileNameStr, "All filters cleared - showing all rows", cursorPosStr)
+						foot.say("All filters cleared - showing all rows")
 					}
 				} else {
-					drawFooter(fileNameStr, "Current column has no filter - navigate to filtered column to remove", cursorPosStr)
+					foot.say("Current column has no filter - navigate to filtered column to remove")
 				}
 			}
 			return nil
@@ -738,16 +572,16 @@ func drawUI() error {
 		// s / S - sort by column, ascending or descending
 		if event.Key() == tcell.KeyRune && (event.Rune() == 's' || event.Rune() == 'S') {
 			_, column := bufferTable.GetSelection()
-			drawFooter(fileNameStr, "Sorting...", cursorPosStr)
+			foot.say("Sorting...")
 			app.ForceDraw()
 			view.SortBy(column, event.Rune() == 'S')
-			drawFooter(fileNameStr, "All Done", cursorPosStr)
+			foot.say("All Done")
 		}
 
 		// i - show stats info for current column
 		if event.Key() == tcell.KeyRune && event.Rune() == 'i' {
 			_, column := bufferTable.GetSelection()
-			drawFooter(fileNameStr, "Calculating statistics...", cursorPosStr)
+			foot.say("Calculating statistics...")
 			app.ForceDraw()
 
 			// The values are those on screen, so a filter narrows the statistics.
@@ -766,7 +600,7 @@ func drawUI() error {
 
 			// Show statistics as a modal dialog with filter indication
 			showStatsDialog(statsS, columnName, colType)
-			drawFooter(fileNameStr, "All Done", cursorPosStr)
+			foot.say("All Done")
 			return nil
 		}
 
@@ -776,11 +610,9 @@ func drawUI() error {
 
 			// Cycle through types: Str -> Num -> Date -> Str
 			next, filterRemoved := view.CycleColType(column)
-			bufferTable.Select(view.Cursor()) // its row may have moved; repaints the footer
+			bufferTable.Select(view.Cursor()) // its row may have moved
 			if filterRemoved {
-				drawFooter(fileNameStr,
-					fmt.Sprintf("No rows match as %s, so the filter was removed", type2name(next)),
-					cursorPosStr)
+				foot.say("No rows match as %s, so the filter was removed", type2name(next))
 			}
 		}
 
@@ -789,9 +621,9 @@ func drawUI() error {
 			_, column := bufferTable.GetSelection()
 
 			if width, limited := view.ToggleWrap(column); limited {
-				drawFooter(fileNameStr, fmt.Sprintf("Column width limited to %d chars", width), cursorPosStr)
+				foot.say("Column width limited to %d chars", width)
 			} else {
-				drawFooter(fileNameStr, "Column width limit removed", cursorPosStr)
+				foot.say("Column width limit removed")
 			}
 
 			// Redraw the table with updated wrapping
@@ -818,7 +650,7 @@ func drawUI() error {
 		// Mark that user has interacted via mouse
 		if action == tview.MouseLeftClick {
 			userMovedCursor = true
-			clearNotice()
+			foot.userActed()
 		}
 
 		// Handle mouse wheel scrolling
@@ -949,13 +781,10 @@ func panelHeight(s statsSummary) int {
 		rows = plot
 	}
 
-	// The frame's laid-out rect is the usable height; it is set once drawUI has
-	// run, which is always the case by the time a panel opens.
+	// The height laid out for the pages is what there is to use.
 	limit := 24
-	if mainPage != nil {
-		if _, _, _, h := mainPage.GetRect(); h > 10 {
-			limit = h - 6
-		}
+	if _, _, _, h := UI.GetRect(); h > 10 {
+		limit = h - 6
 	}
 	if rows > limit {
 		rows = limit

@@ -5,6 +5,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/gdamore/tcell/v2"
 	"github.com/rivo/tview"
@@ -28,7 +29,7 @@ type sheet struct {
 	rowOffset, colOffset int
 	moved                bool
 
-	filtersRemoved int // how many matched nothing once every row was in
+	news string // what happened while the sheet was off screen, to say when it is back
 
 	from int // the sheet to go back to if this one fails to load
 }
@@ -128,20 +129,17 @@ func (s *sheet) prepare() (Intake, error) {
 	return Intake{Source: src, Config: args.intakeConfig(), OnProgress: s.progress.Set}, nil
 }
 
-// status is the footer message for a sheet that has just come on screen.
-func (s *sheet) status() string {
-	rows, loaded, total, complete := s.progress.Snapshot()
+// status says how far the sheet's load has come, in full and cut short.
+func (s *sheet) status(now time.Time) (full, short string) {
+	rows, loaded, total, _ := s.progress.Snapshot()
 	switch {
-	case !complete:
-		return buildLoadingStatus(rows, loaded, total, 0)
-	case s.filtersRemoved == 1:
-		return "No rows match, so the filter was removed"
-	case s.filtersRemoved > 1:
-		return "No rows match, so " + I2S(s.filtersRemoved) + " filters were removed"
+	case s.view.Loading():
+		return loadingStatus(rows, loaded, total, int(now.UnixMilli()/progressRefreshInterval.Milliseconds()))
 	case rows == 0:
-		return emptySheetStatus
+		return emptySheetStatus, emptySheetStatus
 	}
-	return "Loaded " + formatCount(rows) + " rows"
+	full = "Loaded " + formatCount(rows) + " rows"
+	return full, full
 }
 
 // switchSheet puts another sheet on screen, loading it if this is the first
@@ -154,11 +152,11 @@ func switchSheet(index int) {
 	if next.view == nil {
 		intake, err := next.prepare()
 		if err != nil {
-			showNotice(err.Error())
+			foot.showNotice(err.Error())
 			return
 		}
 		next.from = sheets.current
-		next.rowOffset, next.colOffset, next.moved, next.filtersRemoved = 0, 0, false, 0
+		next.rowOffset, next.colOffset, next.moved, next.news = 0, 0, false, ""
 		b, done := next.view.BeginLoad(), make(chan error, 1)
 		go func() { done <- intake.Into(b) }()
 		go refreshWhileLoading(app, next, done, nil)
@@ -177,10 +175,9 @@ func showSheet(index int) {
 	view = s.view
 
 	bufferTable.SetFixed(view.Freeze())
-	fileNameStr = buildFileInfoStr()
-	statusMessage = s.status()
-	s.filtersRemoved = 0              // said once
-	bufferTable.Select(view.Cursor()) // repaints the footer
+	foot.say("%s", s.news)
+	s.news = ""
+	bufferTable.Select(view.Cursor())
 	bufferTable.SetOffset(s.rowOffset, s.colOffset)
 	userMovedCursor = s.moved
 	placeCursor()
@@ -209,7 +206,7 @@ func failSheet(s *sheet, err error) {
 		return
 	}
 	showSheet(back)
-	showNotice(err.Error())
+	foot.showNotice(err.Error())
 }
 
 // handleSheetKey acts on the keys that move between sheets. It reports whether
@@ -348,7 +345,7 @@ func sheetStrip(set *sheetSet, width int) (names, count string) {
 	for i := first; i <= last; i++ {
 		text := escapeMarkup(label(i))
 		if i == current {
-			text = "[#ff9632::b]" + text + "[-::-]"
+			text = "[::b]" + paint(label(i), footerLeftColor) + "[::-]"
 		}
 		parts = append(parts, text)
 	}
